@@ -1,0 +1,5 @@
+*
+!bin/
+bin/*
+!bin/ca-certificates.crt
+!bin/pilot-ctl

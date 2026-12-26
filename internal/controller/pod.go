@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"bytes"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/kuasar-sandbox/piloter/internal/management"
+	"github.com/kuasar-sandbox/piloter/internal/render"
+	v "k8s.io/api/core/v1"
+	rb "k8s.io/api/rbac/v1"
+	m "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/yaml"
+)
+
+var siteFiles = map[string]string{
+	"manifest.yaml":  "/etc/node-infra/manifest.yaml",
+	"conductor.yaml": "/etc/node-conductor/conf.d/50-platform.yaml",
+	"proxy.yaml":     "/etc/node-proxy/conf.d/50-platform.yaml",
+	"vswitch.yaml":   "/etc/connector-vswitch/conf.d/50-platform.yaml",
+	"telemetry.yaml": "/etc/node-telemetry/conf.d/50-platform.yaml",
+}
+
+func (i *instance) index() string { return strconv.Itoa(int(i.w.Spec.Ordinal)) }
+func (i *instance) slot() string  { return string(i.set.UID) + "-" + i.index() }
+func (i *instance) id() string    { return "pilot-" + string(i.w.UID) }
+func (i *instance) labels() map[string]string {
+	return map[string]string{setID: string(i.set.UID), prefix + "ordinal": i.index()}
+}
+
+func (i *instance) access() error {
+	name := i.id()
+	a := newObject("ServiceAccount", name, accounts)
+	a.Object["automountServiceAccountToken"] = false
+	if _, err := i.owned(accounts, a, i.x); err != nil {
+		return err
+	}
+	r := rb.Role{TypeMeta: m.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "Role"}, ObjectMeta: m.ObjectMeta{Name: name}, Rules: []rb.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, ResourceNames: []string{i.w.Name}, Verbs: []string{"get"}}}}
+	if _, err := i.owned(roles, encode(r), i.x); err != nil {
+		return err
+	}
+	b := rb.RoleBinding{TypeMeta: m.TypeMeta{APIVersion: r.APIVersion, Kind: "RoleBinding"}, ObjectMeta: m.ObjectMeta{Name: name}, Subjects: []rb.Subject{{Kind: "ServiceAccount", Name: name, Namespace: i.Namespace}}, RoleRef: rb.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}}
+	_, err := i.owned(bindings, encode(b), i.x)
+	return err
+}
+func secret(name string, data map[string][]byte) *obj {
+	imm := true
+	return encode(v.Secret{TypeMeta: m.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: m.ObjectMeta{Name: name}, Immutable: &imm, Data: data})
+}
+
+// The marker is retained separately: losing the data claim AND its Secret
+// must not turn a previously provisioned ordinal into a new installation.
+func (i *instance) storage() (*obj, []byte, error) {
+	slot := i.slot()
+	s := &i.w.Status
+	claim, err := i.get(pvc, "data-"+slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := i.get(secrets, "key-"+slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	mark, err := i.get(cms, "bound-"+slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, x := range []*obj{claim, key, mark} {
+		if x != nil && (x.GetDeletionTimestamp() != nil || x.GetLabels()[setID] != string(i.set.UID) || x.GetLabels()[prefix+"ordinal"] != i.index()) {
+			return nil, nil, fmt.Errorf("retained storage ownership conflict at %s", x.GetName())
+		}
+	}
+	if claim == nil {
+		if key != nil || mark != nil || s.DataClaimUID != "" {
+			return nil, nil, fmt.Errorf("original claim missing for %s", i.w.Name)
+		}
+		t := i.set.Spec.VolumeClaimTemplate.DeepCopy()
+		if t == nil {
+			return nil, nil, fmt.Errorf("spec.volumeClaimTemplate required: no default installed")
+		}
+		t.TypeMeta = m.TypeMeta{Kind: "PersistentVolumeClaim", APIVersion: "v1"}
+		t.Name = "data-" + slot
+		if t.Labels == nil {
+			t.Labels = map[string]string{}
+		}
+		maps.Copy(t.Labels, i.labels())
+		claim, err = i.create(pvc, encode(t))
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if s.DataClaimUID != "" && s.DataClaimUID != claim.GetUID() {
+		return nil, nil, fmt.Errorf("claim UID changed")
+	}
+	if key == nil {
+		if mark != nil || s.DataKeyUID != "" {
+			return nil, nil, fmt.Errorf("original database key missing")
+		}
+		k := secret("key-"+slot, map[string][]byte{"key": []byte(management.Random())})
+		k.SetLabels(i.labels())
+		key, err = i.create(secrets, k)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if s.DataKeyUID != "" && s.DataKeyUID != key.GetUID() {
+		return nil, nil, fmt.Errorf("database key UID changed")
+	}
+	s.DataKeyUID = key.GetUID()
+	s.DataClaimName = claim.GetName()
+	s.DataClaimUID = claim.GetUID()
+	k, err := decode[v.Secret](key)
+	if err != nil || len(k.Data["key"]) != 64 {
+		return nil, nil, fmt.Errorf("invalid persisted encryption key")
+	}
+	if mark != nil {
+		data, _, _ := unstructured.NestedStringMap(mark.Object, "data")
+		if data["claim"] != string(s.DataClaimUID) || data["key"] != string(s.DataKeyUID) {
+			return nil, nil, fmt.Errorf("retained claim or Secret identity mismatch")
+		}
+		s.DataVolumeUID = types.UID(data["volume"])
+	}
+	return claim, k.Data["key"], nil
+}
+func (i *instance) recordVolume(claim *obj, node *obj) error {
+	c, err := decode[v.PersistentVolumeClaim](claim)
+	if err != nil {
+		return err
+	}
+	if c.Status.Phase != v.ClaimBound || c.Spec.VolumeName == "" {
+		return fmt.Errorf("waiting for bound PVC")
+	}
+	x, err := i.get(pv, c.Spec.VolumeName)
+	if err != nil {
+		return err
+	}
+	if x == nil || x.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("PV unavailable")
+	}
+	vol, err := decode[v.PersistentVolume](x)
+	if err != nil {
+		return err
+	}
+	if vol.Spec.ClaimRef == nil || vol.Spec.ClaimRef.UID != c.UID || vol.Status.Phase != v.VolumeBound {
+		return fmt.Errorf("PV binding mismatch")
+	}
+	s := &i.w.Status
+	if s.DataVolumeUID != "" && s.DataVolumeUID != vol.UID {
+		return fmt.Errorf("bound PV UID changed")
+	}
+	s.DataVolumeUID = vol.UID
+	data := map[string]string{"claim": string(c.UID), "key": string(s.DataKeyUID), "volume": string(vol.UID)}
+	switch {
+	case vol.Spec.CSI != nil:
+		data["driver"] = vol.Spec.CSI.Driver
+		data["handle"] = vol.Spec.CSI.VolumeHandle
+	case vol.Spec.Local != nil:
+		data["node"] = string(node.GetUID())
+		data["path"] = vol.Spec.Local.Path
+	case vol.Spec.HostPath != nil:
+		data["node"] = string(node.GetUID())
+		data["path"] = vol.Spec.HostPath.Path
+	default:
+		data["source"] = digest(vol.Spec.PersistentVolumeSource)
+	}
+	mark, err := i.get(cms, "bound-"+i.slot())
+	if err != nil {
+		return err
+	}
+	if mark == nil {
+		t := newObject("ConfigMap", "bound-"+i.slot(), cms)
+		t.SetLabels(i.labels())
+		t.Object["immutable"] = true
+		unstructured.SetNestedStringMap(t.Object, data, "data")
+		_, err = i.create(cms, t)
+		return err
+	}
+	old, _, _ := unstructured.NestedStringMap(mark.Object, "data")
+	if !maps.Equal(old, data) {
+		return fmt.Errorf("stored volume identity mismatch")
+	}
+	return nil
+}
+
+// Retries before creation (including an ambiguous API timeout) use one
+// Secret. A different Worker UID, revision or preceding Pod UID starts a
+// distinct attempt. The retained database key is not owned by the Worker.
+func (i *instance) runtimeSecretName() string {
+	var previous types.UID
+	if ref := i.w.Status.PodRef; ref != nil {
+		previous = ref.UID
+	}
+	return i.id() + "-" + management.Revision([]byte(i.version+"/"+string(previous)))
+}
+
+// Call only after the previous Pod has gone and its exit has been accounted
+// for. Keep the current attempt if a timed-out create is about to be retried.
+func (i *instance) cleanupRuntimeSecrets(keep string) error {
+	items, err := i.list(secrets, workerID+"="+string(i.w.UID))
+	if err != nil {
+		return err
+	}
+	for j := range items {
+		s := &items[j]
+		if s.GetName() == keep || !strings.HasPrefix(s.GetName(), i.id()+"-") || !m.IsControlledBy(s, i.x) {
+			continue
+		}
+		p, err := i.get(pods, i.w.Name)
+		if err != nil {
+			return err
+		}
+		if p != nil {
+			return fmt.Errorf("Pod appeared during credential cleanup")
+		}
+		if err := i.remove(secrets, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (i *instance) runtimeSecret(plan *render.Plan, key []byte) (string, error) {
+	data := maps.Clone(i.site)
+	var conf map[string]any
+	if err := yaml.Unmarshal(plan.Conductor, &conf); err != nil {
+		return "", err
+	}
+	conf["encryption_key"] = string(key)
+	b, err := yaml.Marshal(conf)
+	if err != nil {
+		return "", err
+	}
+	data["instance.yaml"] = b
+	creds, err := management.Credentials()
+	if err != nil {
+		return "", err
+	}
+	maps.Copy(data, creds)
+	// Credentials are unique to each Pod attempt and never enter ControllerRevision.
+	name := i.runtimeSecretName()
+	stored, err := i.owned(secrets, secret(name, data), i.x)
+	if err != nil {
+		return "", err
+	}
+	// Never start from credentials for a different data key or site.
+	actual, err := decode[v.Secret](stored)
+	if err != nil {
+		return "", err
+	}
+	for k, want := range data {
+		if _, generated := creds[k]; !generated && !bytes.Equal(want, actual.Data[k]) {
+			return "", fmt.Errorf("runtime Secret %s has stale site data", name)
+		}
+	}
+	return name, nil
+}
+func (i *instance) pod(plan *render.Plan, key []byte) (*obj, error) {
+	if err := i.access(); err != nil {
+		return nil, err
+	}
+	p := plan.Pod.DeepCopy()
+	spec := &p.Spec
+	main := &spec.Containers[0]
+	for _, vol := range spec.Volumes {
+		if a := vol.PersistentVolumeClaim; a != nil && strings.HasPrefix(a.ClaimName, "data-") {
+			return nil, fmt.Errorf("additional worker data volume is forbidden")
+		}
+	}
+	name, err := i.runtimeSecret(plan, key)
+	if err != nil {
+		return nil, err
+	}
+	if p.Labels == nil {
+		p.Labels = map[string]string{}
+	}
+	p.Labels[revLabel] = i.version
+	p.Finalizers = []string{final}
+	if p.Annotations == nil {
+		p.Annotations = map[string]string{}
+	}
+	p.Annotations[prefix+"runtime-secret"] = name
+	main.Image = i.image
+	spec.ServiceAccountName = i.id()
+	spec.EnableServiceLinks = ptr(false)
+	spec.InitContainers = append(spec.InitContainers, v.Container{Name: "pilot-install", Image: i.HelperImage, Args: []string{"install", "/out/pilot-ctl"}, VolumeMounts: []v.VolumeMount{{Name: "pilot-bin", MountPath: "/out"}}, SecurityContext: &v.SecurityContext{AllowPrivilegeEscalation: ptr(false), ReadOnlyRootFilesystem: ptr(true), Capabilities: &v.Capabilities{Drop: []v.Capability{"ALL"}}}})
+	mount := func(n, path, sub string, ro bool) {
+		main.VolumeMounts = append(main.VolumeMounts, v.VolumeMount{Name: "pilot-" + n, MountPath: path, SubPath: sub, ReadOnly: ro})
+	}
+	add := func(n string, src v.VolumeSource) {
+		spec.Volumes = append(spec.Volumes, v.Volume{Name: "pilot-" + n, VolumeSource: src})
+	}
+	for _, d := range []string{"run", "tmp", "run/lock"} {
+		n := strings.ReplaceAll(d, "/", "-")
+		add(n, v.VolumeSource{EmptyDir: &v.EmptyDirVolumeSource{Medium: v.StorageMediumMemory}})
+		mount(n, "/"+d, "", false)
+	}
+	add("bin", v.VolumeSource{EmptyDir: &v.EmptyDirVolumeSource{}})
+	mount("bin", "/opt/pilot/pilot-ctl", "pilot-ctl", true)
+	add("data", v.VolumeSource{PersistentVolumeClaim: &v.PersistentVolumeClaimVolumeSource{ClaimName: i.w.Status.DataClaimName}})
+	mount("data", "/var/lib/node-infra", "", false)
+	add("site", v.VolumeSource{Secret: &v.SecretVolumeSource{SecretName: name, DefaultMode: ptr(int32(0400))}})
+	for _, k := range slices.Sorted(maps.Keys(i.site)) {
+		mount("site", siteFiles[k], k, true)
+	}
+	mount("site", "/etc/node-conductor/conf.d/90-instance.yaml", "instance.yaml", true)
+	for _, file := range []string{"tls.crt", "tls.key", "token"} {
+		mount("site", "/opt/pilot/auth/"+file, file, true)
+	}
+	add("network", v.VolumeSource{ConfigMap: &v.ConfigMapVolumeSource{LocalObjectReference: v.LocalObjectReference{Name: i.id() + "-areas"}}})
+	mount("network", "/opt/pilot/net", "", true)
+	field := func(field string) *v.ObjectFieldSelector {
+		return &v.ObjectFieldSelector{APIVersion: "v1", FieldPath: field}
+	}
+	add("identity", v.VolumeSource{DownwardAPI: &v.DownwardAPIVolumeSource{Items: []v.DownwardAPIVolumeFile{{Path: "pod", FieldRef: field("metadata.uid")}, {Path: "worker", FieldRef: field("metadata.labels['" + workerID + "']")}}}})
+	mount("identity", "/opt/pilot/identity", "", true)
+	add("access", v.VolumeSource{Projected: &v.ProjectedVolumeSource{DefaultMode: ptr(int32(0400)), Sources: []v.VolumeProjection{
+		{ServiceAccountToken: &v.ServiceAccountTokenProjection{ExpirationSeconds: ptr(int64(1200)), Path: "token"}},
+		{ConfigMap: &v.ConfigMapProjection{LocalObjectReference: v.LocalObjectReference{Name: "kube-root-ca.crt"}, Items: []v.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}}},
+		{DownwardAPI: &v.DownwardAPIProjection{Items: []v.DownwardAPIVolumeFile{{Path: "namespace", FieldRef: field("metadata.namespace")}}}},
+	}}})
+	mount("access", "/var/run/secrets/kubernetes.io/serviceaccount", "", true)
+	main.Env = append(main.Env, v.EnvVar{Name: "NODE_INFRA_CRI", Value: "1"}, v.EnvVar{Name: "PILOT_SET_UID", Value: string(i.set.UID)}, v.EnvVar{Name: "PILOT_ORDINAL", Value: i.index()}, v.EnvVar{Name: "PILOT_WORKER_UID", Value: string(i.w.UID)})
+	for _, x := range [][2]string{{"PILOT_POD_NAME", "metadata.name"}, {"PILOT_NAMESPACE", "metadata.namespace"}, {"PILOT_POD_UID", "metadata.uid"}, {"POD_IP", "status.podIP"}} {
+		main.Env = append(main.Env, v.EnvVar{Name: x[0], ValueFrom: &v.EnvVarSource{FieldRef: field(x[1])}})
+	}
+	out := encode(p)
+	bind(out, i.x)
+	return i.create(pods, out)
+}
+func ptr[T any](x T) *T { return &x }

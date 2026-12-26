@@ -1,0 +1,8 @@
+# No remote object store. Only local bundles are usable with this example.
+manifest: {key: "", verify_content: true}
+store: {endpoint: ""}
+cache: {endpoint: ""}
+chunker:
+  mode: cdc
+  cdc: {min: 128KiB, avg: 512KiB, max: 1MiB}
+crypto: {chunk: aes, manifest: aes, local: off}

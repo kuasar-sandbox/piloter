@@ -1,0 +1,32 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: pilot-admission}
+webhooks:
+- name: validate.pilot.kuasar-sandbox.io
+  clientConfig:
+    service: {namespace: pilot-system, name: pilot-admission, path: /validate, port: 443}
+    caBundle: CA_BUNDLE
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Fail
+  timeoutSeconds: 5
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: MANAGED_NAMESPACE
+  rules:
+  - apiGroups: [pilot.kuasar-sandbox.io]
+    apiVersions: [v1alpha1]
+    operations: [CREATE, UPDATE, DELETE]
+    resources: [workersets, workersets/scale, workers]
+  - apiGroups: [""]
+    apiVersions: [v1]
+    operations: [CREATE, UPDATE, DELETE]
+    resources: [pods, pods/ephemeralcontainers, pods/resize, services]
+  - apiGroups: [""]
+    apiVersions: [v1]
+    operations: [CREATE]
+    resources: [pods/eviction]
+  - apiGroups: [gateway.networking.k8s.io]
+    apiVersions: [v1]
+    operations: [CREATE, UPDATE, DELETE]
+    resources: [httproutes]

@@ -1,0 +1,8 @@
+checkpoint:
+  mode: bundle
+  remote:
+    manifest: true
+    ref_location_parent: file:///var/lib/node-infra/locations
+units:
+  runner_pools:
+  - {name: r0, resource_pool: default, unit: "sandbox-runner@.service", size: 1, capacity: 4}

@@ -1,0 +1,9 @@
+# Merge patch for lab. Size the system reserve before deploying this.
+spec:
+  egress:
+    areas:
+    - vni: 7
+      pools:
+      - {name: public, maxConnections: 4096}
+      acl:
+      - {action: deny}
