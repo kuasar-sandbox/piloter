@@ -295,3 +295,19 @@ func TestRetirementWaitsForDetachedVolumeAndRetainsClaim(t *testing.T) {
 		t.Fatal("retirement lost the retained claim", err)
 	}
 }
+
+func TestWithdrawPreviousSuccess(t *testing.T) {
+	for _, reason := range []string{"RemovingEndpoints", "Stopping", "Stopped", "Maintenance", "Starting", "Blocked"} {
+		i, _ := lifecycleFixture(t)
+		for _, typ := range []string{"GatewayReady", "EgressReady"} {
+			condition(&i.w.Status.Conditions, i.w.Generation, typ, true, "Confirmed", "old pod")
+		}
+		_ = i.wait(reason, "pending")
+		for _, typ := range []string{"GatewayReady", "EgressReady"} {
+			got := meta.FindStatusCondition(i.w.Status.Conditions, typ)
+			if got == nil || got.Status != m.ConditionUnknown {
+				t.Fatalf("%s: stale condition %+v", reason, got)
+			}
+		}
+	}
+}

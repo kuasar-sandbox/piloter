@@ -20,7 +20,7 @@ export PILOT_IMAGE WORKER_IMAGE
 config/install.sh
 kubectl -n research create configmap pilot-site --from-file=examples/site
 kubectl -n research apply -f examples/worker-set.yaml
-kubectl -n research wait --for=condition=Ready workerSet/lab --timeout=5m
+kubectl -n research wait --for=condition=Ready workerset/lab --timeout=5m
 kubectl -n research get worker,pod,svc
 ```
 

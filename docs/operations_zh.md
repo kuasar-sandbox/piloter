@@ -44,6 +44,8 @@ kubectl -n research cp -c worker "$BUNDLE" "lab-0:$dest/$(basename "$BUNDLE")"
 
 按首页启动 port-forward，再运行 `test/sandbox.py`。若模板内没有 user 账号，指定可用账号。Create 返回 ID 后还要执行命令以确认虚机启动成功。启动失败时先看 `journalctl -u node-conductor` 和 `sandbox-ctl` 日志。对外提供服务前配置 TLS、访问控制和 [Gateway](../examples/gateway-install/README.md)。
 
+小规格测试时，4 GiB 的净池可能被一次默认沙箱预留耗尽。原生压力保护在释放后还会等待稳定窗口，期间可能返回 HTTP 503 和 `node resources temporarily unavailable`。核对 Conductor 的 `node pressure state` 日志和剩余配额，再增大预算或降低单个沙箱规格。测试脚本只对同一已知 ID 的恢复请求遇到该错误时有限重试。不要在创建结果不确定时盲目重复创建。
+
 ## 路由与出站
 
 默认每台生成两个无头 Service，分别指向 3000 和 3001。若需要 API 端口转换，可在新建时使用下面的模板。省略 clusterIP 后自动选择虚拟 IP。无头与普通 Service 互换时逐台维护，待旧 Pod 退出后移除维护标记，控制器将重建相应 Service。
@@ -68,6 +70,7 @@ spec:
 ## 维护、回退和卸载
 
 1. 仅停一台时在 Worker 上添加 `pilot.kuasar-sandbox.io/maintenance=true`。Worker 的 `spec.desiredState` 反映意图。等待 `Ready` 的 reason 变为 `Maintenance` 并确认旧 Pod 已消失。`Draining` 时用 `node-ctl maintenance status` 检查剩余沙箱、构建和写入，按业务要求完成或取消任务。
-2. `RecoveryBlocked` 时核实原节点、Pod、容器终态及存储绑定。故障节点必须先隔离并确认旧进程和写入停止。保留 UID、退出状态及卷的证据。无法重建证据的实例需从已验证的备份恢复到新卷。不要手工移除 finalizer 或并行挂接原卷。
-3. 变更前保存旧版本配置、摘要及数据备份。重新执行安装脚本时默认保留原 helper。升级 helper 要显式设置 `HELPER_IMAGE`。回滚时恢复兼容的站点输入和 `spec.image` 摘要，确认上一台 Ready 后继续。只升级 operator 可使用 `kubectl -n pilot-system rollout undo deployment/pilot-operator`，前提是两个版本兼容现有 CRD 与管理协议。
-4. 卸载先缩容至零，确认 Worker 退役，再删除 WorkerSet。保留或备份每个旧序号的 `data-` PVC、`key-` Secret、`bound-` ConfigMap 和站点输入。它们按组 UID 关联。同名新建不会自动接管旧卷。最后移除准入、Deployment 和 RBAC，仅在全部命名空间都不再使用时移除 CRD。不要直接删除保存持久数据的命名空间。
+2. 在本次 containerd 测试中，systemd 收到 SIGRTMIN+3 后容器退出码为 130，停机期间 Pod 可能短暂显示 Error。对照维护、排空、封闭和容器终态判断异常，单凭退出码无法证明安全。
+3. `RecoveryBlocked` 时核实原节点、Pod、容器终态及存储绑定。故障节点必须先隔离并确认旧进程和写入停止。保留 UID、退出状态及卷的证据。无法重建证据的实例需从已验证的备份恢复到新卷。不要手工移除 finalizer 或并行挂接原卷。
+4. 变更前保存旧版本配置、摘要及数据备份。重新执行安装脚本时默认保留原 helper。升级 helper 要显式设置 `HELPER_IMAGE`。回滚时恢复兼容的站点输入和 `spec.image` 摘要，确认上一台 Ready 后继续。只升级 operator 可使用 `kubectl -n pilot-system rollout undo deployment/pilot-operator`，前提是两个版本兼容现有 CRD 与管理协议。
+5. 卸载先缩容至零，确认 Worker 退役，再删除 WorkerSet。保留或备份每个旧序号的 `data-` PVC、`key-` Secret、`bound-` ConfigMap 和站点输入。它们按组 UID 关联。同名新建不会自动接管旧卷。最后移除准入、Deployment 和 RBAC，仅在全部命名空间都不再使用时移除 CRD。不要直接删除保存持久数据的命名空间。

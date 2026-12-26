@@ -29,6 +29,15 @@ type instance struct {
 }
 
 func (i *instance) wait(reason, msg string) error {
+	// Endpoint and policy evidence belongs to a live Pod. Once we
+	// withdraw it, never report the previous Pod's success as current.
+	if reason != "Draining" && reason != "DrainBlocked" && reason != "SealBlocked" {
+		for _, t := range []string{"GatewayReady", "EgressReady"} {
+			if meta.IsStatusConditionTrue(i.w.Status.Conditions, t) {
+				condition(&i.w.Status.Conditions, i.w.Generation, t, false, "Unreachable", "awaiting confirmation from the serving Pod")
+			}
+		}
+	}
 	condition(&i.w.Status.Conditions, i.w.Generation, "Ready", false, reason, msg)
 	return nil
 }

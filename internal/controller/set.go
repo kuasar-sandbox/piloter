@@ -377,7 +377,7 @@ func (g *group) dispatch(x *obj, k, n, roll int32) error {
 	}
 	run := instance{group: g, x: x, w: w}
 	if err = run.reconcile(); err != nil {
-		condition(&w.Status.Conditions, w.Generation, "Ready", false, "Blocked", err.Error())
+		_ = run.wait("Blocked", err.Error())
 	}
 	if run.deleted {
 		return err

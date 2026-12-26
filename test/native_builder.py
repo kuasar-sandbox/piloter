@@ -82,7 +82,7 @@ def build(kind, fail=False):
             if state["status"] == "error":
                 if fail and "exit status 78" in json.dumps(state.get("logs", [])):
                     return None
-                raise RuntimeError(f"unexpected failure, inspect build {bid} on the Worker")
+                raise RuntimeError(f"unexpected failure in {bid}: {state.get('reason', {})}")
             if state["status"] == "ready":
                 assert not fail and state["profile"] == "e2b" and state["kind"] == kind
                 assert state["templateID"].startswith("e2b-" + kind + "-")
@@ -121,5 +121,8 @@ if __name__ == "__main__":
     if not __debug__ or "@sha256:" not in IMAGE or not os.environ.get("E2B_SANDBOX_URL"):
         raise ValueError("use assertions, a digest-qualified image and an explicit Proxy URL")
     build("sbx", fail=True)
-    for kind in ("img", "sbx", "snp"):
-        use(kind, build(kind))
+    templates = {kind: build(kind) for kind in ("img", "sbx", "snp")}
+    # A resumed default-size Image sandbox can consume the full test pool.
+    # Run it last so pressure relief does not overlap build admission.
+    for kind in ("sbx", "snp", "img"):
+        use(kind, templates[kind])
