@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"fmt"
+
+	v1 "github.com/kuasar-sandbox/piloter/api/v1alpha1"
+	"github.com/kuasar-sandbox/piloter/internal/management"
+	"github.com/kuasar-sandbox/piloter/internal/render"
+	v "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
+	m "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+const (
+	issued    = prefix + "permit-issued"
+	cancelled = prefix + "permit-cancelled"
+)
+
+type instance struct {
+	*group
+	x, p     *obj
+	w        *v1.Worker
+	podState *v.Pod
+	deleted  bool
+}
+
+func (i *instance) wait(reason, msg string) error {
+	// Endpoint and policy evidence belongs to a live Pod. Once we
+	// withdraw it, never report the previous Pod's success as current.
+	if reason != "Draining" && reason != "DrainBlocked" && reason != "SealBlocked" {
+		for _, t := range []string{"GatewayReady", "EgressReady"} {
+			if meta.IsStatusConditionTrue(i.w.Status.Conditions, t) {
+				condition(&i.w.Status.Conditions, i.w.Generation, t, false, "Unreachable", "awaiting confirmation from the serving Pod")
+			}
+		}
+	}
+	condition(&i.w.Status.Conditions, i.w.Generation, "Ready", false, reason, msg)
+	return nil
+}
+func (i *instance) blocked(message string) error {
+	for _, t := range []string{"GatewayReady", "EgressReady"} {
+		if meta.FindStatusCondition(i.w.Status.Conditions, t) != nil {
+			condition(&i.w.Status.Conditions, i.w.Generation, t, false, "Unreachable", message)
+		}
+	}
+	if i.w.Status.PodRef != nil {
+		if err := i.detach(i.w.Status.PodRef.UID); err != nil {
+			message += ": " + err.Error()
+		}
+	}
+	return i.wait("RecoveryBlocked", message)
+}
+func nodeReady(node *obj) bool {
+	n, err := decode[v.Node](node)
+	if err != nil || n == nil || n.DeletionTimestamp != nil {
+		return false
+	}
+	for _, cond := range n.Status.Conditions {
+		if cond.Type == v.NodeReady {
+			return cond.Status == v.ConditionTrue
+		}
+	}
+	return false
+}
+func (p *instance) call(action string) (management.State, error) {
+	secretName := p.p.GetAnnotations()[prefix+"runtime-secret"]
+	raw, err := p.get(secrets, secretName)
+	if err != nil {
+		return management.State{}, err
+	}
+	if raw == nil || checkOwner(raw, p.x) != nil {
+		return management.State{}, fmt.Errorf("missing private management credentials")
+	}
+	key, err := decode[v.Secret](raw)
+	if err != nil {
+		return management.State{}, err
+	}
+	return management.Client(p.ctx, p.podState.Status.PodIP, p.p.GetUID(), key.Data, action)
+}
+func (i *instance) reconcile() error {
+	var err error
+	w := i.w
+	s := &w.Status
+	i.p, err = i.get(pods, w.Name)
+	if err != nil {
+		return err
+	}
+	running := w.Spec.DesiredState == "Running"
+	if i.p == nil {
+		if s.AuthorizedPodUID != "" && s.StoppedPodUID != s.AuthorizedPodUID {
+			return i.blocked("missing authorized Pod without a verified exit")
+		}
+		if !running {
+			// Keep the Worker identity and its storage evidence until even
+			// a stopped or retiring instance has released its original claim.
+			if s.DataVolumeUID != "" || s.StoppedPodUID != "" {
+				claim, err := i.get(pvc, s.DataClaimName)
+				if err != nil {
+					return err
+				}
+				if claim == nil || claim.GetUID() != s.DataClaimUID || claim.GetDeletionTimestamp() != nil {
+					return i.blocked("original data claim missing or changed")
+				}
+				if err = i.checkReleased(claim); err != nil {
+					return i.blocked(err.Error())
+				}
+			}
+			if err = i.cleanupRuntimeSecrets(""); err != nil {
+				return err
+			}
+			if w.Spec.DesiredState == "Retired" {
+				return i.retire()
+			}
+			return i.wait("Maintenance", "stopped; remove maintenance annotation to start")
+		}
+		if i.configErr != nil {
+			return i.wait("InvalidSpec", i.configErr.Error())
+		}
+		if w.Spec.RevisionName != i.version {
+			return i.wait("WaitingForUpdate", "waiting for rollout")
+		}
+		plan, err := render.Build(i.set, w.Spec.Ordinal, i.defaults)
+		if err != nil {
+			return err
+		}
+		claim, key, err := i.storage()
+		if err != nil {
+			return i.blocked(err.Error())
+		}
+		if err = i.endpoints(plan, "pending"); err != nil {
+			return err
+		}
+		if err = i.network(plan); err != nil {
+			return err
+		}
+		if claim.GetDeletionTimestamp() != nil {
+			return i.blocked("claim is terminating")
+		}
+		if err = i.checkReleased(claim); err != nil {
+			return i.blocked(err.Error())
+		}
+		if err = i.cleanupRuntimeSecrets(i.runtimeSecretName()); err != nil {
+			return err
+		}
+		i.p, err = i.pod(plan, key)
+		if err != nil {
+			return err
+		}
+		s.PodRef = &v.ObjectReference{Name: w.Name, UID: i.p.GetUID(), Namespace: w.Namespace}
+		s.NodeUID = ""
+		s.NodeName = ""
+		s.ContainerID = ""
+		s.AuthorizedPodUID = ""
+		s.StoppedPodUID = ""
+		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
+		s.Egress = v1.EgressStatus{}
+		return i.wait("Starting", "waiting for scheduling and volume binding")
+	}
+	if err = checkOwner(i.p, i.x); err != nil {
+		return err
+	}
+	i.podState, err = decode[v.Pod](i.p)
+	if err != nil {
+		return err
+	}
+	pod := i.podState
+	uid := pod.UID
+	if s.PodRef == nil || s.PodRef.UID != uid {
+		if s.AuthorizedPodUID != "" && s.StoppedPodUID != s.AuthorizedPodUID || pod.Annotations[management.Permit] != "" {
+			return i.blocked("unexpected Pod identity")
+		}
+		s.PodRef = &v.ObjectReference{Name: pod.Name, UID: uid, Namespace: w.Namespace}
+		s.AuthorizedPodUID = ""
+		s.StoppedPodUID = ""
+		s.NodeUID = ""
+		s.ContainerID = ""
+		s.NodeName = ""
+		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
+		s.Egress = v1.EgressStatus{}
+	}
+	var main *v.ContainerStatus
+	for k := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[k].Name == "worker" {
+			main = &pod.Status.ContainerStatuses[k]
+		}
+	}
+	if uid == "" || s.AuthorizedPodUID != "" && s.AuthorizedPodUID != uid {
+		return i.blocked("invalid authorization record")
+	}
+	authorized := s.AuthorizedPodUID == uid
+	permit, granted := pod.Annotations[management.Permit], pod.Annotations[issued]
+	approval, cancellation := pod.Annotations[approved], pod.Annotations[cancelled]
+	for _, marker := range []string{permit, granted, approval, cancellation} {
+		if marker != "" && marker != string(uid) {
+			return i.blocked("invalid Pod authorization identity")
+		}
+	}
+	if !authorized && (permit != "" || granted != "") || permit != "" && approval != "" ||
+		cancellation != "" && (approval == "" || granted != "" || permit != "") {
+		return i.blocked("unexpected startup permit")
+	}
+	if authorized && s.StoppedPodUID == uid {
+		return i.finish()
+	}
+	stopped := main != nil && main.State.Terminated != nil
+	terminating := pod.DeletionTimestamp != nil || pod.Status.Phase == v.PodFailed || pod.Status.Phase == v.PodSucceeded || stopped
+	replace := !running || (i.configErr == nil && pod.Labels[revLabel] != w.Spec.RevisionName)
+	// Authorization is durable one reconcile before the actual grant.
+	// A conditional cancellation races the grant on the same Pod version.
+	// A revoked grant (including one approved for deletion) must still go
+	// through Node and container exit verification.
+	if cancellation != "" || permit == "" && granted == "" && approval == "" && (replace || terminating) {
+		return i.cancelUnstarted(authorized)
+	}
+	if granted != "" && permit == "" && approval == "" {
+		return i.blocked("startup permit unexpectedly revoked")
+	}
+	if !authorized && approval != "" {
+		return i.finish()
+	}
+	if authorized && (s.ContainerID == "" || main != nil && main.ContainerID != "" && main.ContainerID != s.ContainerID) {
+		return i.blocked("worker container identity missing or changed")
+	}
+	if !authorized && main != nil && main.ContainerID != "" {
+		s.ContainerID = main.ContainerID
+	}
+	if pod.Spec.NodeName == "" {
+		return i.wait("Pending", "waiting for scheduler")
+	}
+	node, err := i.get(nodes, pod.Spec.NodeName)
+	if err != nil {
+		return err
+	}
+	if !nodeReady(node) || authorized && (node.GetUID() != s.NodeUID || s.NodeName != pod.Spec.NodeName) {
+		if authorized {
+			return i.blocked("original Node is unavailable or changed")
+		}
+		return i.wait("Pending", "waiting for healthy node")
+	}
+	if terminating {
+		if !stopped || !verifiedExit(pod, s.ContainerID) {
+			return i.blocked("waiting for trustworthy terminated container records")
+		}
+		s.StoppedPodUID = uid
+		return i.wait("Stopped", "termination recorded, waiting for volume release")
+	}
+	if pod.Annotations[approved] == string(uid) {
+		return i.requestDelete()
+	}
+	if replace {
+		state, err := i.call("drain")
+		if err != nil {
+			return i.wait("DrainBlocked", err.Error())
+		}
+		if !state.Drained {
+			return i.wait("Draining", state.Summary())
+		}
+		state, err = i.call("seal")
+		if err != nil {
+			return i.wait("SealBlocked", err.Error())
+		}
+		if !state.Sealed() {
+			return i.wait("Draining", state.Summary())
+		}
+		if err = i.detach(uid); err != nil {
+			return i.wait("RemovingEndpoints", err.Error())
+		}
+		return i.requestDelete()
+	}
+	if i.configErr != nil {
+		if !ready(pod) {
+			if err := i.detach(uid); err != nil {
+				return err
+			}
+		}
+		return i.wait("InvalidSpec", i.configErr.Error())
+	}
+	// Keep the old revision available while a higher ordinal is rolling.
+	if w.Spec.RevisionName != i.version {
+		if !ready(pod) {
+			return i.wait("WaitingForUpdate", "waiting for current revision")
+		}
+		return nil
+	}
+	plan, err := render.Build(i.set, w.Spec.Ordinal, i.defaults)
+	if err != nil {
+		return err
+	}
+	claim, _, err := i.storage()
+	if err != nil {
+		return i.blocked(err.Error())
+	}
+	if err = i.recordVolume(claim, node); err != nil {
+		if authorized {
+			return i.blocked(err.Error())
+		}
+		return i.wait("Binding", err.Error())
+	}
+	if len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Name != "worker" || !equality.Semantic.DeepEqual(pod.Spec.Containers[0].Resources, plan.Pod.Spec.Containers[0].Resources) {
+		return i.blocked("admitted resources differ from the generated budget")
+	}
+	s.NodeName = pod.Spec.NodeName
+	s.NodeUID = node.GetUID()
+	s.Resources = pod.Spec.Containers[0].Resources
+	s.Allocatable = plan.Allocatable
+	if !authorized {
+		if main == nil || main.State.Running == nil || main.ContainerID == "" {
+			return i.wait("Starting", "waiting for the main container identity")
+		}
+		// The durable authorization record must precede the UID-specific grant.
+		s.AuthorizedPodUID = uid
+		return i.wait("Authorizing", "volume and node binding verified")
+	}
+	if pod.Annotations[management.Permit] != string(uid) {
+		if pod.Status.Phase == v.PodRunning && s.ContainerID == "" {
+			return i.wait("Starting", "waiting for container ID")
+		}
+		if _, err = i.patch(pods, i.p, map[string]any{"annotations": map[string]any{management.Permit: string(uid), issued: string(uid)}}); err != nil {
+			return err
+		}
+		return i.wait("Starting", "startup authorized")
+	}
+	if err = i.network(plan); err != nil {
+		return err
+	}
+	if !ready(pod) {
+		// Failed egress can itself hold readiness down. Do not wait for
+		// readiness to recover before retrying a previously attempted reload.
+		detachErr := i.detach(uid)
+		if len(plan.Egress.VNIs) > 0 && retryEgress(s, i.areas) && !i.applyEgress(plan) {
+			i.wait("ConfiguringEgress", "waiting for local Area confirmation")
+			return detachErr
+		}
+		if detachErr != nil {
+			return detachErr
+		}
+		return i.wait("Starting", "waiting for native health")
+	}
+	state, err := i.call("status")
+	if err != nil {
+		return i.blocked(err.Error())
+	}
+	if len(plan.Egress.VNIs) > 0 {
+		if s.Egress.AppliedAreasRevision != i.areas || !meta.IsStatusConditionTrue(s.Conditions, "EgressReady") {
+			if !i.applyEgress(plan) {
+				if err := i.detach(uid); err != nil {
+					return err
+				}
+				return i.wait("ConfiguringEgress", "waiting for local Area confirmation")
+			}
+		}
+		condition(&s.Conditions, w.Generation, "EgressReady", true, "Applied", i.areas)
+	} else {
+		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
+		s.Egress = v1.EgressStatus{}
+	}
+	if state.Phase != "running" {
+		if _, err = i.call("health"); err != nil {
+			return i.wait("Restoring", err.Error())
+		}
+		state, err = i.call("resume")
+		if err != nil {
+			return i.wait("Restoring", err.Error())
+		}
+		if state.Phase != "running" {
+			return i.wait("Restoring", "maintenance still active")
+		}
+	}
+	if pod.Labels[management.Label] != string(uid) {
+		if _, err = i.patch(pods, i.p, map[string]any{"labels": map[string]string{management.Label: string(uid)}}); err != nil {
+			return err
+		}
+	}
+	if err = i.endpoints(plan, string(uid)); err != nil {
+		return err
+	}
+	s.CurrentRevision = w.Spec.RevisionName
+	condition(&s.Conditions, w.Generation, "Ready", true, "Available", "authenticated Conductor and Proxy ready")
+	return nil
+}
+func retryEgress(s *v1.WorkerStatus, revision string) bool {
+	previous := s.Egress.AppliedAreasRevision
+	return (previous != "" && previous != revision) || meta.IsStatusConditionFalse(s.Conditions, "EgressReady")
+}
+
+func (i *instance) applyEgress(plan *render.Plan) bool {
+	s := &i.w.Status
+	result, err := i.call("reload/" + i.areas)
+	if err != nil || result.Phase != "applied" {
+		condition(&s.Conditions, i.w.Generation, "EgressReady", false, "Pending", "waiting for applied configuration")
+		return false
+	}
+	s.Egress = plan.Egress
+	s.Egress.AppliedAreasRevision = i.areas
+	condition(&s.Conditions, i.w.Generation, "EgressReady", true, "Applied", i.areas)
+	return true
+}
+
+func ready(pod *v.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == v.PodReady {
+			return c.Status == v.ConditionTrue
+		}
+	}
+	return false
+}
+func verifiedExit(pod *v.Pod, container string) bool {
+	if pod == nil || container == "" || pod.Status.Reason == "NodeLost" {
+		return false
+	}
+	// Match by name. A duplicate status must never stand in for a missing
+	// sidecar. Include init containers (possibly restartable) and debug
+	// containers before releasing the Pod and its data claim.
+	check := func(names []string, statuses []v.ContainerStatus) bool {
+		expected := map[string]bool{}
+		for _, name := range names {
+			expected[name] = true
+		}
+		if len(expected) != len(names) || len(names) != len(statuses) {
+			return false
+		}
+		for _, c := range statuses {
+			t := c.State.Terminated
+			if !expected[c.Name] || t == nil || t.FinishedAt.IsZero() || c.ContainerID == "" || t.ContainerID != c.ContainerID || t.Reason == "ContainerStatusUnknown" || c.Name == "worker" && (c.ContainerID != container || c.RestartCount != 0) {
+				return false
+			}
+			delete(expected, c.Name)
+		}
+		return len(expected) == 0
+	}
+	names := func(containers []v.Container) []string {
+		var out []string
+		for _, c := range containers {
+			out = append(out, c.Name)
+		}
+		return out
+	}
+	var ephemeral []string
+	for _, c := range pod.Spec.EphemeralContainers {
+		ephemeral = append(ephemeral, c.Name)
+	}
+	return len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Name == "worker" &&
+		check(names(pod.Spec.Containers), pod.Status.ContainerStatuses) &&
+		check(names(pod.Spec.InitContainers), pod.Status.InitContainerStatuses) &&
+		check(ephemeral, pod.Status.EphemeralContainerStatuses)
+}
+
+func (i *instance) cancelUnstarted(authorized bool) error {
+	uid := string(i.p.GetUID())
+	if i.p.GetAnnotations()[cancelled] != uid {
+		p, err := i.patch(pods, i.p, map[string]any{"annotations": map[string]any{cancelled: uid, approved: uid}})
+		if err != nil {
+			return err
+		}
+		if p.GetAnnotations()[cancelled] != uid || p.GetAnnotations()[approved] != uid || p.GetAnnotations()[issued] != "" || p.GetAnnotations()[management.Permit] != "" {
+			return i.blocked("cancellation not confirmed")
+		}
+		i.p = p
+	}
+	if authorized {
+		// Persist cancellation before deleting the evidence. After a crash
+		// the UID-specific cancellation remains on the protected Pod.
+		i.w.Status.AuthorizedPodUID = ""
+		return i.wait("Cancelling", "startup cancelled before permit was issued")
+	}
+	return i.finish()
+}
+
+func (i *instance) requestDelete() error {
+	x := i.p
+	if x.GetAnnotations()[approved] != string(x.GetUID()) {
+		var err error
+		x, err = i.patch(pods, x, map[string]any{"annotations": map[string]any{management.Permit: nil, approved: string(x.GetUID())}})
+		if err != nil {
+			return err
+		}
+	}
+	if err := i.remove(pods, x); err != nil {
+		return err
+	}
+	return i.wait("Stopping", "waiting for kubelet termination")
+}
+func (i *instance) finish() error {
+	if i.p.GetDeletionTimestamp() == nil {
+		return i.requestDelete()
+	}
+	if err := i.protect(pods, i.p, false); err != nil {
+		return err
+	}
+	return i.wait("Releasing", "waiting for prior Pod deletion")
+}
+func (i *instance) retire() error {
+	i.deleted = true
+	if i.x.GetDeletionTimestamp() == nil {
+		return i.remove(workers, i.x)
+	}
+	return i.protect(workers, i.x, false)
+}
+func (i *instance) checkReleased(claim *obj) error {
+	// A consumer may predate the PVC itself. Check even on the first
+	// attempt instead of assuming a newly created claim is unused.
+	list, err := i.list(pods, "")
+	if err != nil {
+		return err
+	}
+	for j := range list {
+		p, err := decode[v.Pod](&list[j])
+		if err != nil {
+			return err
+		}
+		for _, vol := range p.Spec.Volumes {
+			if a := vol.PersistentVolumeClaim; a != nil && a.ClaimName == claim.GetName() {
+				return fmt.Errorf("previous volume consumer %s remains", p.Name)
+			}
+		}
+	}
+	c, err := decode[v.PersistentVolumeClaim](claim)
+	if err != nil {
+		return err
+	}
+	if c.Spec.VolumeName != "" {
+		at, err := i.Client.Resource(gvr("storage.k8s.io", "v1", "volumeattachments")).List(i.ctx, m.ListOptions{})
+		if err != nil {
+			return err
+		}
+		for j := range at.Items {
+			name, _, _ := unstructured.NestedString(at.Items[j].Object, "spec", "source", "persistentVolumeName")
+			if name == c.Spec.VolumeName {
+				return fmt.Errorf("waiting for storage detachment")
+			}
+		}
+	}
+	return nil
+}

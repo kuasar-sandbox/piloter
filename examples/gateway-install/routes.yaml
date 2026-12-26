@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Merge patch for an existing WorkerSet. Replace the illustrative domain.
+spec:
+  api:
+    domainSuffix: workers.example.com
+    httpRouteTemplate:
+      spec:
+        parentRefs:
+        - {name: pilot, namespace: pilot-gateway, sectionName: https}
+  proxy:
+    domainSuffix: workers.example.com
+    httpRouteTemplate:
+      spec:
+        parentRefs:
+        - {name: pilot, namespace: pilot-gateway, sectionName: https}

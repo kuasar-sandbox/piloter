@@ -1,0 +1,10 @@
+/bin/
+/dist/
+/pilot-ctl
+__pycache__/
+*.pyc
+*.pem
+*.key
+*.tgz
+*.tar
+.env

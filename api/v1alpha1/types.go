@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package v1alpha1 contains the wire format of the Pilot control-plane API.
+package v1alpha1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+const (
+	Group      = "pilot.kuasar-sandbox.io"
+	Version    = "v1alpha1"
+	APIVersion = Group + "/" + Version
+)
+
+type WorkerSet struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              WorkerSetSpec   `json:"spec"`
+	Status            WorkerSetStatus `json:"status,omitempty"`
+}
+
+type WorkerSetSpec struct {
+	Replicas            *int32                        `json:"replicas,omitempty"`
+	Image               string                        `json:"image,omitempty"`
+	Resources           corev1.ResourceRequirements   `json:"resources,omitempty"`
+	Template            corev1.PodTemplateSpec        `json:"template,omitempty"`
+	VolumeClaimTemplate *corev1.PersistentVolumeClaim `json:"volumeClaimTemplate,omitempty"`
+	ConfigMapRef        *corev1.LocalObjectReference  `json:"configMapRef,omitempty"`
+	SecretRef           *corev1.LocalObjectReference  `json:"secretRef,omitempty"`
+	API                 Endpoint                      `json:"api,omitempty"`
+	Proxy               Endpoint                      `json:"proxy,omitempty"`
+	Egress              Egress                        `json:"egress,omitempty"`
+}
+
+func (s WorkerSetSpec) Count() int32 {
+	if s.Replicas == nil {
+		return 1
+	}
+	return *s.Replicas
+}
+
+type Endpoint struct {
+	DomainSuffix string `json:"domainSuffix,omitempty"`
+	// A nil prefix selects the endpoint default. An explicit empty prefix omits it.
+	DomainPrefix      *string         `json:"domainPrefix,omitempty"`
+	ServiceTemplate   *corev1.Service `json:"serviceTemplate,omitempty"`
+	HTTPRouteTemplate *RouteTemplate  `json:"httpRouteTemplate,omitempty"`
+}
+
+type RouteTemplate struct {
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              map[string]any `json:"spec"`
+}
+
+type Egress struct {
+	Areas []Area `json:"areas,omitempty"`
+}
+
+type Area struct {
+	VNI   int32            `json:"vni"`
+	Pools []Pool           `json:"pools,omitempty"`
+	ACL   []map[string]any `json:"acl,omitempty"`
+	DNAT  []map[string]any `json:"dnat,omitempty"`
+	// Omitting routes enables a single Pool as the default; [] disables it.
+	Routes *[]map[string]any `json:"routes,omitempty"`
+}
+
+type Pool struct {
+	Name           string `json:"name"`
+	MaxConnections int64  `json:"maxConnections,omitempty"`
+}
+
+type WorkerSetStatus struct {
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	Replicas           int32              `json:"replicas"`
+	ReadyReplicas      int32              `json:"readyReplicas"`
+	UpdatedReplicas    int32              `json:"updatedReplicas,omitempty"`
+	Selector           string             `json:"selector,omitempty"`
+	CurrentRevision    string             `json:"currentRevision,omitempty"`
+	UpdateRevision     string             `json:"updateRevision,omitempty"`
+	AreasRevision      string             `json:"areasRevision,omitempty"`
+	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+}
+
+type Worker struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              WorkerSpec   `json:"spec"`
+	Status            WorkerStatus `json:"status,omitempty"`
+}
+
+type WorkerSpec struct {
+	Ordinal      int32  `json:"ordinal"`
+	RevisionName string `json:"revisionName"`
+	DesiredState string `json:"desiredState"`
+}
+
+type WorkerStatus struct {
+	ContainerID        string                      `json:"containerID,omitempty"`
+	AuthorizedPodUID   types.UID                   `json:"authorizedPodUID,omitempty"`
+	StoppedPodUID      types.UID                   `json:"stoppedPodUID,omitempty"`
+	DataVolumeUID      types.UID                   `json:"dataVolumeUID,omitempty"`
+	DataKeyUID         types.UID                   `json:"dataKeyUID,omitempty"`
+	ObservedGeneration int64                       `json:"observedGeneration,omitempty"`
+	CurrentRevision    string                      `json:"currentRevision,omitempty"`
+	PodRef             *corev1.ObjectReference     `json:"podRef,omitempty"`
+	NodeName           string                      `json:"nodeName,omitempty"`
+	NodeUID            types.UID                   `json:"nodeUID,omitempty"`
+	DataClaimName      string                      `json:"dataClaimName,omitempty"`
+	DataClaimUID       types.UID                   `json:"dataClaimUID,omitempty"`
+	Resources          corev1.ResourceRequirements `json:"resources,omitempty"`
+	Allocatable        corev1.ResourceList         `json:"allocatable,omitempty"`
+	API                EndpointStatus              `json:"api,omitempty"`
+	Proxy              EndpointStatus              `json:"proxy,omitempty"`
+	Egress             EgressStatus                `json:"egress,omitempty"`
+	Conditions         []metav1.Condition          `json:"conditions,omitempty"`
+}
+
+type EndpointStatus struct {
+	Address     string `json:"address,omitempty"`
+	ServiceName string `json:"serviceName,omitempty"`
+	Hostname    string `json:"hostname,omitempty"`
+	RouteName   string `json:"routeName,omitempty"`
+}
+
+type EgressStatus struct {
+	TransitGatewayIP     string  `json:"transitGatewayIP,omitempty"`
+	VNIs                 []int32 `json:"vnis,omitempty"`
+	AppliedAreasRevision string  `json:"appliedAreasRevision,omitempty"`
+}

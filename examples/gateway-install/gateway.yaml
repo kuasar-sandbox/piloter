@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+# Requires Gateway API standard CRDs, pilot-gateway + research namespaces
+# and a TLS Secret named gateway-tls in pilot-gateway.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: traefik-controller, namespace: pilot-gateway}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: pilot-gateway-topology}
+rules:
+- apiGroups: [""]
+  resources: [namespaces]
+  verbs: [list, watch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gatewayclasses]
+  verbs: [list, watch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gatewayclasses/status]
+  verbs: [update]
+- apiGroups: [certificates.k8s.io]
+  resources: [clustertrustbundles]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: pilot-gateway-topology}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pilot-gateway-topology}
+subjects:
+- {kind: ServiceAccount, name: traefik-controller, namespace: pilot-gateway}
+---
+# Bind these permissions only in the two watched namespaces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: pilot-gateway-routes}
+rules:
+- apiGroups: [""]
+  resources: [services, secrets, configmaps]
+  verbs: [list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [list, watch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gateways, httproutes, grpcroutes, tcproutes, tlsroutes, referencegrants, backendtlspolicies, listenersets]
+  verbs: [list, watch]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [gateways/status, httproutes/status, grpcroutes/status, tcproutes/status, tlsroutes/status, backendtlspolicies/status, listenersets/status]
+  verbs: [update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: pilot-gateway-routes, namespace: pilot-gateway}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pilot-gateway-routes}
+subjects:
+- {kind: ServiceAccount, name: traefik-controller, namespace: pilot-gateway}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: pilot-gateway-routes, namespace: research}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pilot-gateway-routes}
+subjects:
+- {kind: ServiceAccount, name: traefik-controller, namespace: pilot-gateway}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pilot, namespace: pilot-gateway}
+spec:
+  type: NodePort
+  selector: {app: pilot-traefik}
+  ports:
+  - {name: https, port: 443, nodePort: 30443, targetPort: 8443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: traefik, namespace: pilot-gateway}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: pilot-traefik}}
+  template:
+    metadata: {labels: {app: pilot-traefik}}
+    spec:
+      serviceAccountName: traefik-controller
+      containers:
+      - name: traefik
+        # Official Traefik v3.8.3 multi-platform image.
+        image: docker.io/library/traefik@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+        env:
+        - name: NODE_IP
+          valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+        args:
+        - --global.checknewversion=false
+        - --global.sendanonymoususage=false
+        - --providers.kubernetesgateway=true
+        - --providers.kubernetesgateway.gatewayclass=pilot-traefik
+        - --providers.kubernetesgateway.namespaces=pilot-gateway,research
+        - --providers.kubernetesgateway.statusaddress.ip=$(NODE_IP)
+        - --entrypoints.websecure.address=:8443
+        readinessProbe:
+          tcpSocket: {port: 8443}
+        securityContext:
+          runAsUser: 65532
+          runAsNonRoot: true
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities: {drop: ["ALL"]}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: pilot-traefik}
+spec: {controllerName: traefik.io/gateway-controller}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: pilot, namespace: pilot-gateway}
+spec:
+  gatewayClassName: pilot-traefik
+  listeners:
+  - name: https
+    port: 8443
+    protocol: HTTPS
+    tls:
+      mode: Terminate
+      certificateRefs: [{name: gateway-tls}]
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            kubernetes.io/metadata.name: research

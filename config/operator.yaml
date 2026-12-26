@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: pilot-operator, namespace: pilot-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: pilot-topology}
+rules:
+- apiGroups: [""]
+  resources: [nodes, persistentvolumes]
+  verbs: [get]
+- apiGroups: [storage.k8s.io]
+  resources: [volumeattachments]
+  verbs: [list]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [httproutes]
+  verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: pilot-topology}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pilot-topology}
+subjects:
+- {kind: ServiceAccount, name: pilot-operator, namespace: pilot-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: pilot-operator, namespace: MANAGED_NAMESPACE}
+rules:
+- apiGroups: [pilot.kuasar-sandbox.io]
+  resources: [workersets, workers, workersets/finalizers, workers/finalizers, workersets/status, workers/status]
+  verbs: [get, list, create, update, patch, delete]
+- apiGroups: [""]
+  resources: [pods, services, serviceaccounts, configmaps, secrets]
+  verbs: [get, list, create, update, patch, delete]
+- apiGroups: [""]
+  resources: [persistentvolumeclaims]
+  verbs: [get, create]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [roles, rolebindings]
+  verbs: [get, create]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [list]
+- apiGroups: [apps]
+  resources: [controllerrevisions]
+  verbs: [get, create]
+- apiGroups: [gateway.networking.k8s.io]
+  resources: [httproutes]
+  verbs: [get, list, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: pilot-operator, namespace: MANAGED_NAMESPACE}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pilot-operator}
+subjects:
+- {kind: ServiceAccount, name: pilot-operator, namespace: pilot-system}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pilot-admission, namespace: pilot-system}
+spec:
+  selector: {app.kubernetes.io/name: pilot-operator}
+  ports: [{name: https, port: 443, targetPort: 9443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: pilot-operator, namespace: pilot-system}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app.kubernetes.io/name: pilot-operator}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: pilot-operator}}
+    spec:
+      serviceAccountName: pilot-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: operator
+        image: PILOT_IMAGE
+        args:
+        - operator
+        - --namespace=MANAGED_NAMESPACE
+        - --worker-image=WORKER_IMAGE
+        - --helper-image=HELPER_IMAGE
+        - --site-config=pilot-site
+        - --webhook-address=:9443
+        - --tls-cert=/tls/tls.crt
+        - --tls-key=/tls/tls.key
+        resources: {requests: {cpu: 100m, memory: 64Mi}}
+        readinessProbe:
+          httpGet: {path: /healthz, port: 9443, scheme: HTTPS}
+          periodSeconds: 3
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts: [{name: tls, mountPath: /tls, readOnly: true}]
+      volumes:
+      - name: tls
+        secret: {secretName: pilot-admission-tls}

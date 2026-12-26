@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+
+	v1 "github.com/kuasar-sandbox/piloter/api/v1alpha1"
+	"github.com/kuasar-sandbox/piloter/internal/management"
+	"github.com/kuasar-sandbox/piloter/internal/render"
+	av "k8s.io/api/admission/v1"
+	v "k8s.io/api/core/v1"
+	m "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+func (c *Controller) Validate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		w.WriteHeader(405)
+		return
+	}
+	var in av.AdmissionReview
+	if json.NewDecoder(io.LimitReader(r.Body, 5<<20)).Decode(&in) != nil || in.Request == nil {
+		w.WriteHeader(400)
+		return
+	}
+	req := in.Request
+	out := &av.AdmissionResponse{UID: req.UID, Allowed: true}
+	if err := (scope{c, r.Context()}).admit(req); err != nil {
+		out.Allowed = false
+		out.Result = &m.Status{Message: err.Error(), Reason: m.StatusReasonForbidden, Code: 403}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(av.AdmissionReview{TypeMeta: m.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}, Response: out})
+}
+func managed(x *obj) bool {
+	if x == nil {
+		return false
+	}
+	ref := m.GetControllerOf(x)
+	if ref != nil && ref.APIVersion == v1.APIVersion {
+		return true
+	}
+	return x.GetLabels()[workerID] != "" || x.GetLabels()[setID] != ""
+}
+func protected(x *obj) map[string]string {
+	fields := map[string]string{}
+	if x == nil {
+		return fields
+	}
+	for k, v := range x.GetLabels() {
+		if strings.HasPrefix(k, prefix) {
+			fields["l"+k] = v
+		}
+	}
+	for k, v := range x.GetAnnotations() {
+		if strings.HasPrefix(k, prefix) && k != maintenance {
+			fields["a"+k] = v
+		}
+	}
+	if slices.Contains(x.GetFinalizers(), final) {
+		fields["finalizer"] = "yes"
+	}
+	return fields
+}
+func (c scope) admit(r *av.AdmissionRequest) error {
+	if r.Namespace != c.Namespace || r.SubResource == "status" {
+		return nil
+	}
+	operator := r.UserInfo.Username == c.OperatorUser
+	read := func(raw []byte) (*obj, error) {
+		if len(raw) == 0 {
+			return nil, nil
+		}
+		o := &obj{}
+		if err := json.Unmarshal(raw, &o.Object); err != nil {
+			return nil, err
+		}
+		return o, nil
+	}
+	raw, err := read(r.Object.Raw)
+	if err != nil {
+		return err
+	}
+	old, err := read(r.OldObject.Raw)
+	if err != nil {
+		return err
+	}
+	kind := r.Resource.Resource
+	if kind == "pods" && r.SubResource == "eviction" {
+		p, err := c.get(pods, r.Name)
+		if err != nil {
+			return err
+		}
+		if managed(p) {
+			return fmt.Errorf("Worker Pod: request maintenance before evicting %s", r.Name)
+		}
+		return nil
+	}
+	if kind == "workersets" {
+		if r.Operation == av.Delete {
+			return nil
+		}
+		if r.SubResource == "scale" {
+			parent, err := c.get(sets, r.Name)
+			if err != nil || parent == nil {
+				return fmt.Errorf("WorkerSet not found")
+			}
+			spec, ok := raw.Object["spec"].(map[string]any)
+			if !ok {
+				return fmt.Errorf("invalid Scale")
+			}
+			parent.Object["spec"].(map[string]any)["replicas"] = spec["replicas"]
+			raw = parent
+		} else if !operator && !reflect.DeepEqual(protected(old), protected(raw)) {
+			return fmt.Errorf("reserved WorkerSet fields")
+		}
+		if operator {
+			return nil
+		}
+		set, err := decode[v1.WorkerSet](raw)
+		if err != nil {
+			return err
+		}
+		if set.Spec.Count() == 0 {
+			return nil
+		}
+		if set.Spec.VolumeClaimTemplate == nil {
+			return fmt.Errorf("spec.volumeClaimTemplate is required")
+		}
+		return render.Validate(set, c.Defaults)
+	}
+	if kind == "workers" {
+		if operator {
+			return nil
+		}
+		if r.Operation == av.Update && old != nil && raw != nil && reflect.DeepEqual(old.Object["spec"], raw.Object["spec"]) && reflect.DeepEqual(protected(old), protected(raw)) && reflect.DeepEqual(old.GetOwnerReferences(), raw.GetOwnerReferences()) {
+			if a := raw.GetAnnotations()[maintenance]; a == "" || a == "true" || a == "false" {
+				return nil
+			}
+		}
+		return fmt.Errorf("Worker is managed by its WorkerSet")
+	}
+	if kind == "pods" && r.Operation == av.Delete && managed(old) {
+		// After Pilot initiated a graceful deletion, kubelet shortens
+		// the grace period when shutdown is complete. The Pilot finalizer
+		// still holds the object until we persist the exit evidence.
+		node, _, _ := unstructured.NestedString(old.Object, "spec", "nodeName")
+		kubelet := node != "" && r.UserInfo.Username == "system:node:"+node && old.GetDeletionTimestamp() != nil
+		if (!operator && !kubelet) || old.GetAnnotations()[approved] != string(old.GetUID()) {
+			return fmt.Errorf("Pod is protected until Pilot confirms retirement")
+		}
+		return nil
+	}
+	if kind == "pods" && r.Operation == av.Create {
+		p, err := decode[v.Pod](raw)
+		if err != nil {
+			return err
+		}
+		for _, vol := range p.Spec.Volumes {
+			if a := vol.PersistentVolumeClaim; a != nil {
+				claim, err := c.get(pvc, a.ClaimName)
+				if err != nil {
+					return err
+				}
+				if managed(claim) && (!operator || !managed(raw) || claim.GetLabels()[setID] != p.Labels[setID]) {
+					return fmt.Errorf("reserved worker data claim")
+				}
+			}
+		}
+		if managed(raw) {
+			if !operator || p.Spec.HostNetwork || p.Spec.HostPID || p.Spec.HostIPC || p.Spec.RestartPolicy != v.RestartPolicyNever || p.Annotations[management.Permit] != "" || p.Annotations[issued] != "" || p.Annotations[cancelled] != "" || p.Annotations[approved] != "" || len(p.Spec.Containers) == 0 || p.Spec.Containers[0].Name != "worker" || !slices.Contains(p.Finalizers, final) {
+				return fmt.Errorf("invalid Worker Pod")
+			}
+			main := p.Spec.Containers[0]
+			if len(main.Command) > 0 || len(main.Args) > 0 || main.SecurityContext == nil || main.SecurityContext.Privileged == nil || !*main.SecurityContext.Privileged {
+				return fmt.Errorf("invalid system container")
+			}
+			for _, vol := range p.Spec.Volumes {
+				if vol.HostPath != nil {
+					return fmt.Errorf("hostPath not allowed")
+				}
+			}
+			for _, set := range [][]v.Container{p.Spec.Containers, p.Spec.InitContainers} {
+				for _, ct := range set {
+					for _, mount := range ct.VolumeMounts {
+						if mount.MountPropagation != nil && *mount.MountPropagation == v.MountPropagationBidirectional {
+							return fmt.Errorf("host mount propagation forbidden")
+						}
+					}
+				}
+			}
+		}
+	}
+	if !operator && (managed(old) || managed(raw)) {
+		if r.Operation == av.Delete && old != nil && kind != "pods" {
+			ref := m.GetControllerOf(old)
+			if ref != nil && ref.Kind == "Worker" {
+				w, err := c.get(workers, ref.Name)
+				if err != nil {
+					return err
+				}
+				if w == nil || w.GetUID() != ref.UID {
+					return nil
+				}
+				inst, err := decode[v1.Worker](w)
+				if err != nil {
+					return err
+				}
+				if inst.Spec.DesiredState == "Retired" && w.GetDeletionTimestamp() != nil {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("%s is managed by Pilot", kind)
+	}
+	return nil
+}

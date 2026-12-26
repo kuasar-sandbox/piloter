@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"fmt"
+	"maps"
+	"reflect"
+	"strings"
+
+	"github.com/kuasar-sandbox/piloter/internal/management"
+	"github.com/kuasar-sandbox/piloter/internal/render"
+	v "k8s.io/api/core/v1"
+	meta "k8s.io/apimachinery/pkg/api/meta"
+	m "k8s.io/apimachinery/pkg/apis/meta/v1"
+	u "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+func (i *instance) network(p *render.Plan) error {
+	x := newObject("ConfigMap", i.id()+"-areas", cms)
+	x.Object["data"] = map[string]any{"areas.json": string(p.Areas)}
+	old, err := i.owned(cms, x, i.x)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(x.Object["data"], old.Object["data"]) {
+		old.Object["data"] = x.Object["data"]
+		_, err = i.api(cms).Update(i.ctx, old, m.UpdateOptions{})
+	}
+	return err
+}
+func (i *instance) detach(uid types.UID) error {
+	if i.p != nil && i.p.GetLabels()[management.Label] == string(uid) {
+		x, err := i.patch(pods, i.p, map[string]any{"labels": map[string]any{management.Label: nil}})
+		if err != nil {
+			return err
+		}
+		i.p = x
+	}
+	var pending error
+	for _, role := range []string{"api", "proxy"} {
+		name := i.w.Name + "-" + role
+		svc, err := i.get(services, name)
+		if err != nil {
+			return err
+		}
+		if svc == nil {
+			continue
+		}
+		if err = checkOwner(svc, i.x); err != nil {
+			return err
+		}
+		old, _, _ := u.NestedString(svc.Object, "spec", "selector", management.Label)
+		if old == string(uid) {
+			u.SetNestedStringMap(svc.Object, map[string]string{management.Label: "pending", workerID: string(i.w.UID)}, "spec", "selector")
+			if _, err = i.api(services).Update(i.ctx, svc, m.UpdateOptions{}); err != nil {
+				return err
+			}
+		}
+		copies, err := i.list(slicesAPI, "kubernetes.io/service-name="+name)
+		if err != nil {
+			return err
+		}
+		for j := range copies {
+			for _, ep := range objects(copies[j].Object, "endpoints") {
+				target, _, _ := u.NestedString(ep, "targetRef", "uid")
+				ready, found, _ := u.NestedBool(ep, "conditions", "ready")
+				if target == string(uid) && (ready || !found) {
+					pending = fmt.Errorf("%s still has endpoints", name)
+				}
+			}
+		}
+	}
+	return pending
+}
+func (i *instance) endpoints(p *render.Plan, uid string) error {
+	s := &i.w.Status
+	for _, svc := range p.Services {
+		svc.Spec.Selector = map[string]string{management.Label: uid, workerID: string(i.w.UID), setID: string(i.set.UID)}
+		x := encode(svc)
+		x.SetKind("Service")
+		x.SetAPIVersion("v1")
+		old, err := i.owned(services, x, i.x)
+		if err != nil {
+			return err
+		}
+		existing, err := decode[v.Service](old)
+		if err != nil {
+			return err
+		}
+		if (existing.Spec.ClusterIP == "None") != (svc.Spec.ClusterIP == "None") {
+			// A Service cannot change between headless and virtual IP in place.
+			// Recreate only after maintenance or an ordered Pod replacement.
+			if uid == "pending" && i.p == nil {
+				if err := i.remove(services, old); err != nil {
+					return err
+				}
+				return fmt.Errorf("replacing stopped Worker Service %s", svc.Name)
+			}
+			return fmt.Errorf("%s requires Worker maintenance to replace the Service", svc.Name)
+		}
+		if err = i.updateSpec(services, x, old); err != nil {
+			return err
+		}
+	}
+	hadRoutes := s.API.RouteName != "" || s.Proxy.RouteName != ""
+	s.API = p.API
+	s.Proxy = p.Proxy
+	if len(p.Routes) == 0 && !hadRoutes && meta.FindStatusCondition(s.Conditions, "GatewayReady") == nil {
+		meta.RemoveStatusCondition(&s.Conditions, "GatewayReady")
+		return nil
+	}
+	if err := i.ingress(p); err != nil {
+		if p.API.RouteName != "" && p.Proxy.RouteName != "" {
+			exact, lookup := i.get(routes, p.API.RouteName)
+			if lookup == nil && (exact == nil || !m.IsControlledBy(exact, i.x) || !resolved(exact)) {
+				wildcard, lookup := i.get(routes, p.Proxy.RouteName)
+				if lookup == nil && wildcard != nil && m.IsControlledBy(wildcard, i.x) {
+					if removeErr := i.remove(routes, wildcard); removeErr != nil {
+						return removeErr
+					}
+				}
+			}
+		}
+		condition(&s.Conditions, i.w.Generation, "GatewayReady", false, "WaitingForRoutes", err.Error())
+		return nil
+	}
+	if len(p.Routes) == 0 {
+		meta.RemoveStatusCondition(&s.Conditions, "GatewayReady")
+	} else {
+		for _, route := range p.Routes {
+			if err := i.checkBackend(route.GetName()); err != nil {
+				condition(&s.Conditions, i.w.Generation, "GatewayReady", false, "WaitingForBackend", err.Error())
+				return nil
+			}
+		}
+		condition(&s.Conditions, i.w.Generation, "GatewayReady", true, "Resolved", "target parents accepted routes to worker-specific backends")
+	}
+	return nil
+}
+func (i *instance) updateSpec(r resource, x, old *obj) error {
+	// API defaulting adds values such as clusterIPs and route filter defaults.
+	// Keep the accepted shape and reconcile if either desired or live data changed.
+	a := old.GetAnnotations()
+	if a == nil {
+		a = map[string]string{}
+	}
+	h := digest([]any{x.Object["spec"], x.GetLabels(), x.GetAnnotations()})
+	if a[prefix+"desired"] == h && a[prefix+"accepted"] == digest(old.Object["spec"]) {
+		return nil
+	}
+	labels := old.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	maps.Copy(labels, x.GetLabels())
+	maps.Copy(a, x.GetAnnotations())
+	old.SetLabels(labels)
+	old.SetAnnotations(a)
+	if r == services {
+		live := old.Object["spec"].(map[string]any)
+		incoming := x.Object["spec"].(map[string]any)
+		for _, k := range []string{"clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"} {
+			if _, ok := incoming[k]; !ok && live[k] != nil {
+				incoming[k] = live[k]
+			}
+		}
+	}
+	old.Object["spec"] = x.Object["spec"]
+	updated, err := i.api(r).Update(i.ctx, old, m.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	_, err = i.patch(r, updated, map[string]any{"annotations": map[string]string{prefix + "desired": h, prefix + "accepted": digest(updated.Object["spec"])}})
+	return err
+}
+func objects(data map[string]any, path ...string) []map[string]any {
+	xs, _, _ := u.NestedSlice(data, path...)
+	var out []map[string]any
+	for _, v := range xs {
+		if x, ok := v.(map[string]any); ok {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+func gateway(parent map[string]any, ns string) string {
+	if s, _ := parent["namespace"].(string); s != "" {
+		ns = s
+	}
+	return ns + "/" + fmt.Sprint(parent["name"])
+}
+func overlap(a, b map[string]any, ans, bns string) bool {
+	if gateway(a, ans) != gateway(b, bns) {
+		return false
+	}
+	for _, key := range []string{"sectionName", "port"} {
+		if a[key] != nil && b[key] != nil && a[key] != b[key] {
+			return false
+		}
+	}
+	return true
+}
+func hostCollision(a, b string) bool {
+	if a == b || a == "" || b == "" {
+		return true
+	}
+	return strings.HasPrefix(a, "*.") && strings.HasSuffix(b, a[1:]) || strings.HasPrefix(b, "*.") && strings.HasSuffix(a, b[1:])
+}
+func conflict(x, y *obj) bool {
+	a, _, _ := u.NestedStringSlice(x.Object, "spec", "hostnames")
+	b, _, _ := u.NestedStringSlice(y.Object, "spec", "hostnames")
+	if len(b) == 0 {
+		b = []string{""}
+	}
+	for _, p := range objects(x.Object, "spec", "parentRefs") {
+		for _, q := range objects(y.Object, "spec", "parentRefs") {
+			if !overlap(p, q, x.GetNamespace(), y.GetNamespace()) {
+				continue
+			}
+			for _, h := range a {
+				for _, k := range b {
+					if hostCollision(h, k) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+func resolved(x *obj) bool {
+	expected := objects(x.Object, "spec", "parentRefs")
+	if len(expected) == 0 {
+		return false
+	}
+	for _, parent := range expected {
+		found := false
+		for _, p := range objects(x.Object, "status", "parents") {
+			q, ok := p["parentRef"].(map[string]any)
+			if !ok || gateway(parent, x.GetNamespace()) != gateway(q, x.GetNamespace()) || parent["sectionName"] != q["sectionName"] || parent["port"] != q["port"] {
+				continue
+			}
+			flags := map[any]bool{}
+			for _, c := range objects(p, "conditions") {
+				if c["status"] == "True" && c["observedGeneration"] == x.GetGeneration() {
+					flags[c["type"]] = true
+				}
+			}
+			if flags["Accepted"] && flags["ResolvedRefs"] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+func (i *instance) ingress(p *render.Plan) error {
+	all, err := i.Client.Resource(routes).List(i.ctx, m.ListOptions{})
+	if err != nil {
+		return err
+	}
+	desired := map[string]bool{}
+	for _, x := range p.Routes {
+		desired[x.GetName()] = true
+	}
+	for _, role := range []string{"proxy", "api"} {
+		name := i.w.Name + "-" + role
+		if desired[name] {
+			continue
+		}
+		for j := range all.Items {
+			old := &all.Items[j]
+			if old.GetName() == name && old.GetNamespace() == i.Namespace && m.IsControlledBy(old, i.x) {
+				if err = i.remove(routes, old); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, x := range p.Routes {
+		for j := range all.Items {
+			y := &all.Items[j]
+			if !m.IsControlledBy(y, i.x) && conflict(x, y) {
+				// Withdraw both halves, wildcard first, if a conflicting
+				// route appears after this Worker was already published.
+				for _, role := range []string{"proxy", "api"} {
+					old, err := i.get(routes, i.w.Name+"-"+role)
+					if err != nil {
+						return err
+					}
+					if old != nil && m.IsControlledBy(old, i.x) {
+						if err = i.remove(routes, old); err != nil {
+							return err
+						}
+					}
+				}
+				return fmt.Errorf("host already claimed by %s/%s", y.GetNamespace(), y.GetName())
+			}
+		}
+	}
+	for _, x := range p.Routes {
+		old, err := i.owned(routes, x, i.x)
+		if err != nil {
+			return err
+		}
+		if err = i.updateSpec(routes, x, old); err != nil {
+			return err
+		}
+		live, err := i.get(routes, x.GetName())
+		if err != nil {
+			return err
+		}
+		if live == nil || live.GetUID() != old.GetUID() || !resolved(live) {
+			return fmt.Errorf("waiting for %s", x.GetName())
+		}
+	}
+	return nil
+}
+
+// checkBackend binds route acceptance to the same live Pod whose local
+// control endpoint authenticated. DNS and TLS are verified by the SDK test.
+func (i *instance) checkBackend(service string) error {
+	if i.podState == nil || i.podState.Status.PodIP == "" || i.podState.UID == "" {
+		return fmt.Errorf("waiting for authorized Pod")
+	}
+	endpoints, err := i.list(slicesAPI, "kubernetes.io/service-name="+service)
+	if err != nil {
+		return err
+	}
+	found := false
+	for n := range endpoints {
+		for _, ep := range objects(endpoints[n].Object, "endpoints") {
+			live, ok, _ := u.NestedBool(ep, "conditions", "ready")
+			if ok && !live {
+				continue
+			}
+			id, _, _ := u.NestedString(ep, "targetRef", "uid")
+			ips, _, _ := u.NestedStringSlice(ep, "addresses")
+			if id != string(i.podState.UID) || len(ips) == 0 {
+				return fmt.Errorf("%s has an unexpected backend", service)
+			}
+			for _, ip := range ips {
+				valid := ip == i.podState.Status.PodIP
+				for _, other := range i.podState.Status.PodIPs {
+					valid = valid || ip == other.IP
+				}
+				if !valid {
+					return fmt.Errorf("%s has an unexpected backend address", service)
+				}
+			}
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("waiting for %s endpoint", service)
+	}
+	return nil
+}

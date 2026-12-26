@@ -1,0 +1,29 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: Verify modules and formatting
+        run: |
+          go mod tidy -diff
+          go mod verify
+          test -z "$(gofmt -l api cmd internal)"
+      - run: make test
+      - run: hack/envtest.sh
+      - run: make image && docker run --rm pilot/pilot-ctl:ci version
+        env:
+          VERSION: ci
