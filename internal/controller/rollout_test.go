@@ -250,7 +250,7 @@ func TestBackendAvailability(t *testing.T) {
 	if !meta.IsStatusConditionTrue(i.w.Status.Conditions, "Available") {
 		t.Fatal(i.w.Status.Conditions)
 	}
-	for _, field := range []string{"uid", "ready", "terminating", "address", "port", "protocol"} {
+	for _, field := range []string{"uid", "ready", "unknown", "serving", "terminating", "address", "port", "protocol"} {
 		x := backends["proxy"].DeepCopy()
 		ep := x.Object["endpoints"].([]any)[0].(map[string]any)
 		port := x.Object["ports"].([]any)[1].(map[string]any)
@@ -259,6 +259,10 @@ func TestBackendAvailability(t *testing.T) {
 			ep["targetRef"].(map[string]any)["uid"] = "old"
 		case "ready":
 			ep["conditions"].(map[string]any)["ready"] = false
+		case "unknown":
+			delete(ep["conditions"].(map[string]any), "ready")
+		case "serving":
+			ep["conditions"].(map[string]any)["serving"] = false
 		case "terminating":
 			ep["conditions"].(map[string]any)["terminating"] = true
 		case "address":

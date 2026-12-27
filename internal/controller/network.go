@@ -380,8 +380,14 @@ func (i *instance) checkBackend(service string) error {
 		for _, ep := range objects(endpoints[n].Object, "endpoints") {
 			live, ok, _ := u.NestedBool(ep, "conditions", "ready")
 			terminating, _, _ := u.NestedBool(ep, "conditions", "terminating")
-			if !ok || !live || terminating {
+			if ok && !live || terminating {
 				continue
+			}
+			// Consumers may treat absent readiness as usable. Do not
+			// silently ignore an ambiguous backend next to a healthy one.
+			serving, known, _ := u.NestedBool(ep, "conditions", "serving")
+			if !ok || known && !serving {
+				return fmt.Errorf("%s backend has unconfirmed readiness", service)
 			}
 			kind, _, _ := u.NestedString(ep, "targetRef", "kind")
 			name, _, _ := u.NestedString(ep, "targetRef", "name")

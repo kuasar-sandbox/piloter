@@ -107,6 +107,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	cfg.Wrap(c.WrapClient)
 	cfg.QPS = 100
 	cfg.Burst = 180
 	cfg.Timeout = 20 * time.Second

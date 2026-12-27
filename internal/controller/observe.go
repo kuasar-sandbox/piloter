@@ -19,6 +19,7 @@ import (
 
 type telemetry struct {
 	cycles, errors, setErrors, last, durationMS, eventsFailed atomic.Int64
+	requests, throttled                                       atomic.Int64
 }
 
 func (c *Controller) observeSync(ctx context.Context) error {
@@ -34,11 +35,31 @@ func (c *Controller) observeSync(ctx context.Context) error {
 	return err
 }
 
+type observedClient struct {
+	next    http.RoundTripper
+	metrics *telemetry
+}
+
+func (o observedClient) RoundTrip(req *http.Request) (*http.Response, error) {
+	o.metrics.requests.Add(1)
+	response, err := o.next.RoundTrip(req)
+	if response != nil && response.StatusCode == http.StatusTooManyRequests {
+		o.metrics.throttled.Add(1)
+	}
+	return response, err
+}
+
+// WrapClient counts API requests without retaining URLs, headers or bodies.
+func (c *Controller) WrapClient(next http.RoundTripper) http.RoundTripper {
+	return observedClient{next: next, metrics: &c.metrics}
+}
+
 func (c *Controller) Metrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	t := &c.metrics
 	fmt.Fprintf(w, "pilot_sync_total %d\npilot_sync_errors_total %d\npilot_set_errors_total %d\npilot_last_sync_timestamp_seconds %d\npilot_sync_duration_milliseconds %d\npilot_event_errors_total %d\n",
 		t.cycles.Load(), t.errors.Load(), t.setErrors.Load(), t.last.Load(), t.durationMS.Load(), t.eventsFailed.Load())
+	fmt.Fprintf(w, "pilot_kubernetes_requests_total %d\npilot_kubernetes_throttled_total %d\n", t.requests.Load(), t.throttled.Load())
 	if !c.Leader.Load() {
 		fmt.Fprintln(w, "pilot_leader 0")
 		return

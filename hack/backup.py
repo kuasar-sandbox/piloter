@@ -41,6 +41,7 @@ def sha(data):
 
 
 def get(namespace, resource, name=""):
+    require(not name.startswith("-"), "invalid object name")
     cmd = ["kubectl", "--request-timeout=15s", "-n", namespace, "get", resource]
     if name:
         cmd.append(name)
@@ -178,7 +179,8 @@ def locked(data, expected):
             raise Refused("node-infra still holds the data directory") from error
         with os.fdopen(os.open(".pilot-identity", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                                dir_fd=fd), "rb") as f:
-            require(stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+            info = os.fstat(f.fileno())
+            require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 16384
                     and json.loads(f.read(16384)) == expected, "volume .pilot-identity mismatch")
         yield root
         require(os.path.samestat(os.fstat(fd), root.stat()), "data root changed")
@@ -242,6 +244,7 @@ def authenticate(key, record):
 
 def run(args):
     before, key = evidence(args)
+    require(not args.backup.is_symlink(), "linked backup directory")
     backup = args.backup.resolve()
     writing = args.action == "create"
     if args.action == "rehearse":

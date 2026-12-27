@@ -38,7 +38,7 @@ def invalid_templates():
 
 
 def private_site():
-    # Check actual manifests and the site inputs mounted in each Pending
+    # Check actual manifests and the site inputs prepared for each Pending
     # Worker. No external Store, kubelet or S3 endpoint is needed here.
     site = api.ROOT / "examples" / "private-site"
     api.kube("create", "configmap", "private-site", "--from-file=" + str(site / "conductor.yaml"))
@@ -51,7 +51,7 @@ def private_site():
         files = api.get(api.CORE + "/secrets/" + secret)["data"]
         for file in ("conductor.yaml", "manifest.yaml"):
             assert base64.b64decode(files[file]) == (site / file).read_bytes()
-    print("private site ConfigMap and labeled Secret mounted on both Workers")
+    print("private site ConfigMap and labeled Secret combined for both Pending Workers")
 
 
 def hold_serving_worker(pod, calls):

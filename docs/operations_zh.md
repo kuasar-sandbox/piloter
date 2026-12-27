@@ -81,7 +81,7 @@ kubectl -n research get workerset,worker -o yaml
 kubectl -n pilot-system get endpointslice -l kubernetes.io/service-name=pilot-metrics
 ```
 
-Prometheus 按 Pod 抓取 9090 端口的 `/metrics`。限制该端口仅供内部监控。检查 `pilot_leader` 的总和及主副本的 `pilot_last_sync_timestamp_seconds`、`pilot_set_errors_total` 和 `pilot_worker_condition`。持续没有主副本时，检查 Lease、证书、RBAC 和准入配置。控制器每轮读取最新对象，默认完成一轮后等待五秒。全量恢复与大规模负载需要结合目标 API Server 的限流实测。
+Prometheus 按 Pod 抓取 9090 端口的 `/metrics`。限制该端口仅供内部监控。检查 `pilot_leader` 的总和及主副本的 `pilot_last_sync_timestamp_seconds`、`pilot_set_errors_total` 和 `pilot_worker_condition`。持续没有主副本时，检查 Lease、证书、RBAC 和准入配置。控制器每轮读取最新对象，默认完成一轮后等待五秒。结合 `pilot_kubernetes_requests_total` 和 `pilot_kubernetes_throttled_total` 查看集群请求量和 HTTP 429 次数。全量恢复与大规模负载需要结合目标 API Server 的限流实测。
 
 | 现象 | 处理 |
 | --- | --- |

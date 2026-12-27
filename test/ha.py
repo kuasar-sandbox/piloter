@@ -63,6 +63,7 @@ def main():
     assert lab.uid(lab.get(lab.PODS + "/lab-0")) == original
     lab.wait("new writer active", lambda: "pilot_sync_total 0\n" not in metrics(standby[2]))
     assert "pilot_workers 2\n" in metrics(standby[2])
+    assert "pilot_kubernetes_requests_total 0\n" not in metrics(standby[2])
     assert lab.get(lab.CORE + "/events")["items"]
     print("one Lease writer, two validators, standby admission and takeover passed")
     lab.stop(standby[0])
