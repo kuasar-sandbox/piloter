@@ -22,10 +22,11 @@ const (
 
 type instance struct {
 	*group
-	x, p     *obj
-	w        *v1.Worker
-	podState *v.Pod
-	deleted  bool
+	x, p            *obj
+	w               *v1.Worker
+	podState        *v.Pod
+	deleted         bool
+	holdReplacement bool
 }
 
 func (i *instance) wait(reason, msg string) error {
@@ -39,6 +40,7 @@ func (i *instance) wait(reason, msg string) error {
 		}
 	}
 	condition(&i.w.Status.Conditions, i.w.Generation, "Ready", false, reason, msg)
+	condition(&i.w.Status.Conditions, i.w.Generation, "Available", false, reason, msg)
 	return nil
 }
 func (i *instance) blocked(message string) error {
@@ -98,9 +100,9 @@ func (i *instance) reconcile() error {
 			// Keep the Worker identity and its storage evidence until even
 			// a stopped or retiring instance has released its original claim.
 			if s.DataVolumeUID != "" || s.StoppedPodUID != "" {
-				claim, err := i.get(pvc, s.DataClaimName)
+				claim, _, err := i.storage()
 				if err != nil {
-					return err
+					return i.blocked(err.Error())
 				}
 				if claim == nil || claim.GetUID() != s.DataClaimUID || claim.GetDeletionTimestamp() != nil {
 					return i.blocked("original data claim missing or changed")
@@ -208,7 +210,8 @@ func (i *instance) reconcile() error {
 	}
 	stopped := main != nil && main.State.Terminated != nil
 	terminating := pod.DeletionTimestamp != nil || pod.Status.Phase == v.PodFailed || pod.Status.Phase == v.PodSucceeded || stopped
-	replace := !running || (i.configErr == nil && pod.Labels[revLabel] != w.Spec.RevisionName)
+	outdated := pod.Labels[revLabel] != w.Spec.RevisionName || w.Annotations[renewPodUID] == string(uid)
+	replace := !running || (i.configErr == nil && outdated && !i.holdReplacement)
 	// Authorization is durable one reconcile before the actual grant.
 	// A conditional cancellation races the grant on the same Pod version.
 	// A revoked grant (including one approved for deletion) must still go
@@ -243,6 +246,15 @@ func (i *instance) reconcile() error {
 	}
 	if terminating {
 		if !stopped || !verifiedExit(pod, s.ContainerID) {
+			// An ordinary sidecar can outlive a crashed worker indefinitely.
+			// Ask kubelet to end the Pod but retain the finalizer until *all*
+			// exits are verified against the original Node and container IDs.
+			if authorized && pod.DeletionTimestamp == nil && verifiedMainExit(pod, s.ContainerID) {
+				if err = i.detach(uid); err != nil {
+					return i.wait("RemovingEndpoints", err.Error())
+				}
+				return i.requestDelete()
+			}
 			return i.blocked("waiting for trustworthy terminated container records")
 		}
 		s.StoppedPodUID = uid
@@ -250,6 +262,18 @@ func (i *instance) reconcile() error {
 	}
 	if pod.Annotations[approved] == string(uid) {
 		return i.requestDelete()
+	}
+	// Verify the original binding before draining, and also on Workers
+	// serving an older revision while their peers roll.
+	claim, _, err := i.storage()
+	if err != nil {
+		return i.blocked(err.Error())
+	}
+	if err = i.recordVolume(claim, node); err != nil {
+		if authorized {
+			return i.blocked(err.Error())
+		}
+		return i.wait("Binding", err.Error())
 	}
 	if replace {
 		state, err := i.call("drain")
@@ -271,34 +295,29 @@ func (i *instance) reconcile() error {
 		}
 		return i.requestDelete()
 	}
-	if i.configErr != nil {
-		if !ready(pod) {
-			if err := i.detach(uid); err != nil {
-				return err
-			}
-		}
+	if i.configErr != nil && s.CurrentRevision == "" {
 		return i.wait("InvalidSpec", i.configErr.Error())
 	}
-	// Keep the old revision available while a higher ordinal is rolling.
-	if w.Spec.RevisionName != i.version {
-		if !ready(pod) {
+	// Check the old revision without applying a different revision's plan.
+	// This also refreshes endpoint evidence after controller restarts.
+	if i.configErr != nil || w.Spec.RevisionName != i.version || outdated {
+		if !authorized || !ready(pod) || pod.Labels[management.Label] != string(uid) {
 			return i.wait("WaitingForUpdate", "waiting for current revision")
 		}
+		state, err := i.call("status")
+		if err != nil {
+			return i.blocked(err.Error())
+		}
+		if state.Phase != "running" {
+			return i.wait("WaitingForUpdate", "current revision is not serving")
+		}
+		condition(&s.Conditions, w.Generation, "Ready", true, "Available", "authenticated Conductor and Proxy ready")
+		i.checkAvailability()
 		return nil
 	}
 	plan, err := render.Build(i.set, w.Spec.Ordinal, i.defaults)
 	if err != nil {
 		return err
-	}
-	claim, _, err := i.storage()
-	if err != nil {
-		return i.blocked(err.Error())
-	}
-	if err = i.recordVolume(claim, node); err != nil {
-		if authorized {
-			return i.blocked(err.Error())
-		}
-		return i.wait("Binding", err.Error())
 	}
 	if len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Name != "worker" || !equality.Semantic.DeepEqual(pod.Spec.Containers[0].Resources, plan.Pod.Spec.Containers[0].Resources) {
 		return i.blocked("admitted resources differ from the generated budget")
@@ -331,7 +350,8 @@ func (i *instance) reconcile() error {
 		// Failed egress can itself hold readiness down. Do not wait for
 		// readiness to recover before retrying a previously attempted reload.
 		detachErr := i.detach(uid)
-		if len(plan.Egress.VNIs) > 0 && retryEgress(s, i.areas) && !i.applyEgress(plan) {
+		initial := pod.Annotations[prefix+"initial-areas"]
+		if len(plan.Egress.VNIs) > 0 && retryEgress(s, i.areas, initial) && !i.applyEgress(plan) {
 			i.wait("ConfiguringEgress", "waiting for local Area confirmation")
 			return detachErr
 		}
@@ -380,10 +400,21 @@ func (i *instance) reconcile() error {
 	}
 	s.CurrentRevision = w.Spec.RevisionName
 	condition(&s.Conditions, w.Generation, "Ready", true, "Available", "authenticated Conductor and Proxy ready")
+	if i.certificateDue() {
+		condition(&s.Conditions, w.Generation, "CredentialsExpiring", true, "RenewalDue", "management credentials pending ordered renewal")
+	} else {
+		meta.RemoveStatusCondition(&s.Conditions, "CredentialsExpiring")
+	}
+	i.checkAvailability()
 	return nil
 }
-func retryEgress(s *v1.WorkerStatus, revision string) bool {
+func retryEgress(s *v1.WorkerStatus, revision, initial string) bool {
 	previous := s.Egress.AppliedAreasRevision
+	if previous == "" {
+		// Initial policy may have failed before the first Ready observation.
+		// The Pod records the original revision across controller restarts.
+		previous = initial
+	}
 	return (previous != "" && previous != revision) || meta.IsStatusConditionFalse(s.Conditions, "EgressReady")
 }
 
@@ -408,6 +439,29 @@ func ready(pod *v.Pod) bool {
 	}
 	return false
 }
+func exitRecord(c v.ContainerStatus, container string) bool {
+	t := c.State.Terminated
+	return t != nil && !t.FinishedAt.IsZero() && c.ContainerID != "" && t.ContainerID == c.ContainerID &&
+		t.Reason != "ContainerStatusUnknown" && (c.Name != "worker" || c.ContainerID == container && c.RestartCount == 0)
+}
+
+func verifiedMainExit(pod *v.Pod, container string) bool {
+	if pod == nil || container == "" || pod.Status.Reason == "NodeLost" || pod.Spec.RestartPolicy != v.RestartPolicyNever ||
+		len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Name != "worker" {
+		return false
+	}
+	found := false
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == "worker" {
+			if found || !exitRecord(c, container) {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
 func verifiedExit(pod *v.Pod, container string) bool {
 	if pod == nil || container == "" || pod.Status.Reason == "NodeLost" {
 		return false
@@ -424,8 +478,7 @@ func verifiedExit(pod *v.Pod, container string) bool {
 			return false
 		}
 		for _, c := range statuses {
-			t := c.State.Terminated
-			if !expected[c.Name] || t == nil || t.FinishedAt.IsZero() || c.ContainerID == "" || t.ContainerID != c.ContainerID || t.Reason == "ContainerStatusUnknown" || c.Name == "worker" && (c.ContainerID != container || c.RestartCount != 0) {
+			if !expected[c.Name] || !exitRecord(c, container) {
 				return false
 			}
 			delete(expected, c.Name)
@@ -521,6 +574,13 @@ func (i *instance) checkReleased(claim *obj) error {
 	c, err := decode[v.PersistentVolumeClaim](claim)
 	if err != nil {
 		return err
+	}
+	// An empty/replaced binding could make the attachment lookup miss the
+	// original volume. Never retire or schedule a replacement on that basis.
+	if i.w.Status.DataVolumeUID != "" {
+		if _, err := i.boundVolume(c); err != nil {
+			return err
+		}
 	}
 	if c.Spec.VolumeName != "" {
 		at, err := i.Client.Resource(gvr("storage.k8s.io", "v1", "volumeattachments")).List(i.ctx, m.ListOptions{})

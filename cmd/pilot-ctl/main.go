@@ -7,11 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/google/go-containerregistry/pkg/name"
 	"io"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -67,8 +68,8 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 	var c controller.Controller
-	var conf, addr, cert, key, cpu, mem string
-	var interval time.Duration
+	var conf, compatible, cpu, mem string
+	var o options
 	fs := flag.NewFlagSet("operator", flag.ContinueOnError)
 	fs.StringVar(&c.Namespace, "namespace", "", "managed namespace")
 	fs.StringVar(&conf, "kubeconfig", "", "use in-cluster configuration by default")
@@ -79,14 +80,18 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&c.SiteSecret, "site-secret", "", "default site Secret")
 	fs.StringVar(&cpu, "reserve-cpu", "1", "system CPU budget per Worker")
 	fs.StringVar(&mem, "reserve-memory", "4Gi", "system memory budget per Worker")
-	fs.DurationVar(&interval, "interval", 5*time.Second, "resync interval")
-	fs.StringVar(&addr, "webhook-address", "", "listen address for validation (requires TLS)")
-	fs.StringVar(&cert, "tls-cert", "", "webhook certificate")
-	fs.StringVar(&key, "tls-key", "", "webhook key")
+	fs.DurationVar(&o.interval, "interval", 5*time.Second, "resync interval")
+	fs.StringVar(&o.addr, "webhook-address", "", "listen address for validation (requires TLS)")
+	fs.StringVar(&o.cert, "tls-cert", "", "webhook certificate")
+	fs.StringVar(&o.key, "tls-key", "", "webhook key")
+	fs.StringVar(&compatible, "compatible-worker-images", "", "additional qualified node-infra digests separated by commas")
+	fs.BoolVar(&o.elect, "leader-election", false, "coordinate using the pilot-system Lease")
+	fs.BoolVar(&o.rotate, "rotate-admission", false, "rotate the installed pilot-admission-tls certificate")
+	fs.StringVar(&o.metrics, "metrics-address", "", "listen address for Prometheus metrics")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if interval <= 0 {
+	if o.interval <= 0 {
 		return fmt.Errorf("interval must be positive")
 	}
 	c.Defaults.Reserve = v.ResourceList{}
@@ -109,20 +114,14 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if addr == "" {
-		return c.Run(ctx, interval)
+	if compatible != "" {
+		c.CompatibleImages = strings.Split(compatible, ",")
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/validate", c.Validate)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
-	server := http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second}
-	out := make(chan error, 2)
-	go func() { out <- server.ListenAndServeTLS(cert, key) }()
-	go func() { out <- c.Run(ctx, interval) }()
-	select {
-	case <-ctx.Done():
-		return server.Close()
-	case err = <-out:
-		return err
+	for _, pin := range append([]string{c.Defaults.Image, c.HelperImage}, c.CompatibleImages...) {
+		if _, err := name.NewDigest(pin); err != nil {
+			return fmt.Errorf("a pinned OCI manifest is required for %q: %w", pin, err)
+		}
 	}
+	c.Events = true
+	return serveOperator(ctx, &c, cfg, o)
 }

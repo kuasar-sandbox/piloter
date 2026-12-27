@@ -4,6 +4,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -50,7 +51,7 @@ func (c *Controller) Run(ctx context.Context, interval time.Duration) error {
 		return fmt.Errorf("namespace, operator user and helper image required")
 	}
 	for {
-		if err := c.Sync(ctx); err != nil {
+		if err := c.observeSync(ctx); err != nil {
 			log.Printf("sync: %v", err)
 		}
 		select {
@@ -74,6 +75,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 		go func() {
 			defer func() { <-slots; wg.Done() }()
 			if err := sc.syncSet(&list[i]); err != nil {
+				c.metrics.setErrors.Add(1)
 				log.Printf("set %s: %v", list[i].GetName(), err)
 			}
 		}()
@@ -170,7 +172,14 @@ func (g *group) config() error {
 		}
 		for k, x := range key.Data {
 			if _, dup := g.site[k]; dup {
-				return fmt.Errorf("duplicate site input %s", k)
+				// Explicit per-set files override installation defaults.
+				// Reject ambiguous inputs at the same precedence.
+				if (s.ConfigMapRef == nil) == (s.SecretRef == nil) {
+					return fmt.Errorf("duplicate site input %s", k)
+				}
+				if s.ConfigMapRef != nil {
+					continue
+				}
 			}
 			g.site[k] = x
 		}
@@ -185,7 +194,7 @@ func (g *group) config() error {
 	}
 	g.defaults = g.Defaults
 	g.defaults.Conductor = g.site["conductor.yaml"]
-	if err := render.Validate(g.set, g.defaults); err != nil {
+	if err := g.validateInput(); err != nil {
 		return err
 	}
 	src := s.Image
@@ -196,6 +205,9 @@ func (g *group) config() error {
 	}
 	pin, err := g.resolve(src)
 	if err != nil {
+		return err
+	}
+	if err := g.verifyImage(pin); err != nil {
 		return err
 	}
 	g.image = pin
@@ -216,6 +228,72 @@ func (g *group) config() error {
 	r := encode(map[string]any{"apiVersion": "apps/v1", "kind": "ControllerRevision", "metadata": map[string]any{"name": "pilot-" + string(g.set.UID) + "-" + g.version}, "revision": g.set.Generation, "data": data})
 	_, err = g.owned(revisions, r, g.parent)
 	return err
+}
+
+// The in-flight ordinal is durable in the Worker: the spec records the target
+// before draining and currentRevision is updated only after reconciliation.
+// A superseding revision (including rollback) must finish that same ordinal.
+// A missing backend also holds the slot, even if the local process is ready.
+type rollout struct {
+	active, unavailable, next int32
+	unavailableCount          int
+	paused, activeStarted     bool
+}
+
+const renewPodUID = prefix + "renew-pod-uid"
+
+func newRollout() rollout {
+	return rollout{active: -1, unavailable: -1, next: -1}
+}
+
+func available(w *v1.Worker) bool {
+	return w.Generation == w.Status.ObservedGeneration &&
+		meta.IsStatusConditionTrue(w.Status.Conditions, "Ready") &&
+		meta.IsStatusConditionTrue(w.Status.Conditions, "Available")
+}
+
+func (r *rollout) consider(w *v1.Worker, version string) {
+	k := w.Spec.Ordinal
+	if w.Annotations[maintenance] == "true" || w.Spec.DesiredState != "Running" || w.DeletionTimestamp != nil {
+		if w.Status.CurrentRevision != "" {
+			r.paused = true
+		}
+		return
+	}
+	if w.Status.CurrentRevision != "" {
+		if k > r.active && (w.Spec.RevisionName != w.Status.CurrentRevision || w.Annotations[renewPodUID] != "") {
+			r.active = k
+			// Assigning the target bumps generation before issuing drain.
+			// The old Ready=True is still evidence of a serving process.
+			r.activeStarted = meta.IsStatusConditionFalse(w.Status.Conditions, "Ready")
+		}
+		if !available(w) {
+			r.unavailable = max(r.unavailable, k)
+			r.unavailableCount++
+		}
+	}
+	if w.Spec.RevisionName != version || meta.IsStatusConditionTrue(w.Status.Conditions, "CredentialsExpiring") {
+		r.next = max(r.next, k)
+	}
+}
+
+func (r *rollout) ordinal() int32 {
+	switch {
+	case r.active >= 0:
+		// A peer may lose its endpoint after target assignment. Recheck the
+		// budget before disrupting another serving Pod, but do not suspend
+		// recovery of a Pod already drained or stopped.
+		if !r.activeStarted && (r.paused || r.unavailableCount > 1 || r.unavailable >= 0 && r.unavailable != r.active) {
+			return -1
+		}
+		return r.active
+	case r.paused:
+		return -1
+	case r.unavailable >= 0:
+		return r.unavailable
+	default:
+		return r.next
+	}
 }
 
 func (c scope) syncSet(parent *obj) error {
@@ -247,8 +325,7 @@ func (c scope) syncSet(parent *obj) error {
 	}
 	// Only one previously running ordinal may roll at once, highest first.
 	byID := map[int32]*obj{}
-	var roll int32 = -1
-	busy := false
+	progress := newRollout()
 	status := set.Status
 	status.Replicas = 0
 	status.ReadyReplicas = 0
@@ -274,26 +351,17 @@ func (c scope) syncSet(parent *obj) error {
 		}
 		byID[k] = x
 		status.Replicas++
-		ready := meta.IsStatusConditionTrue(w.Status.Conditions, "Ready") && w.Generation == w.Status.ObservedGeneration
-		if ready {
+		if available(w) {
 			status.ReadyReplicas++
 		}
-		if g.configErr == nil && k < n && w.Annotations[maintenance] != "true" {
-			if w.Spec.RevisionName == g.version {
-				if w.Status.CurrentRevision == g.version {
-					status.UpdatedReplicas++
-				}
-				if !ready && w.Status.CurrentRevision != "" {
-					busy = true
-				}
-			} else if k > roll {
-				roll = k
+		if g.configErr == nil && k < n {
+			progress.consider(w, g.version)
+			if w.Annotations[maintenance] != "true" && w.Spec.RevisionName == g.version && w.Status.CurrentRevision == g.version {
+				status.UpdatedReplicas++
 			}
 		}
 	}
-	if busy {
-		roll = -1
-	}
+	roll := progress.ordinal()
 	ords := make([]int32, 0, len(items))
 	for i := range byID {
 		ords = append(ords, i)
@@ -365,26 +433,60 @@ func (g *group) dispatch(x *obj, k, n, roll int32) error {
 		desired.DesiredState = "Maintenance"
 	default:
 		desired.DesiredState = "Running"
-		if g.configErr == nil && (k == roll || w.Spec.DesiredState != "Running") {
+		// A fully stopped Worker can come back on the latest revision
+		// without displacing a serving Pod. Cancelling maintenance before
+		// shutdown must use the same rollout slot as any other live update.
+		resuming := w.Spec.DesiredState != "Running" && w.Status.StoppedPodUID != "" &&
+			w.Status.StoppedPodUID == w.Status.AuthorizedPodUID
+		if g.configErr == nil && (k == roll || resuming) {
 			desired.RevisionName = g.version
 		}
 	}
 	if desired != w.Spec {
+		if desired.RevisionName != w.Spec.RevisionName && w.Status.CurrentRevision != "" {
+			if err := g.preflight(x, w); err != nil {
+				return g.observeWorker(x, w, false, fmt.Errorf("preflight %s: %w", w.Name, err))
+			}
+		}
 		cp := x.DeepCopy()
 		cp.Object["spec"] = encode(map[string]any{"spec": desired}).Object["spec"]
 		_, err = g.api(workers).Update(g.ctx, cp, m.UpdateOptions{})
 		return err
 	}
-	run := instance{group: g, x: x, w: w}
-	if err = run.reconcile(); err != nil {
+	// Renew credentials using the same serialized, preflighted rollout as a
+	// revision change. Persist the exact old Pod UID before the first drain.
+	if ref := w.Status.PodRef; ref != nil && ref.UID != "" && desired.DesiredState == "Running" {
+		renew := w.Annotations[renewPodUID]
+		if renew != "" && renew != string(ref.UID) {
+			_, err = g.patch(workers, x, map[string]any{"annotations": map[string]any{renewPodUID: nil}})
+			return err
+		}
+		if k == roll && renew == "" && g.configErr == nil && available(w) &&
+			meta.IsStatusConditionTrue(w.Status.Conditions, "CredentialsExpiring") {
+			if err := g.preflight(x, w); err != nil {
+				return g.observeWorker(x, w, false, fmt.Errorf("renew %s: %w", w.Name, err))
+			}
+			_, err = g.patch(workers, x, map[string]any{"annotations": map[string]string{renewPodUID: string(ref.UID)}})
+			return err
+		}
+	}
+	return g.observeWorker(x, w, k != roll && w.Status.CurrentRevision != "", nil)
+}
+
+// A failed dry-run must not suspend health and storage checks or apply the
+// rejected configuration. The group copy is private to this Worker.
+func (g group) observeWorker(x *obj, w *v1.Worker, hold bool, candidateErr error) error {
+	if candidateErr != nil {
+		g.configErr = candidateErr
+	}
+	run := instance{group: &g, x: x, w: w, holdReplacement: hold}
+	err := run.reconcile()
+	if err != nil {
 		_ = run.wait("Blocked", err.Error())
 	}
-	if run.deleted {
-		return err
+	if !run.deleted {
+		w.Status.ObservedGeneration = w.Generation
+		err = errors.Join(err, g.status(workers, x, w.Status))
 	}
-	w.Status.ObservedGeneration = w.Generation
-	if statusErr := g.status(workers, x, w.Status); statusErr != nil {
-		return statusErr
-	}
-	return err
+	return errors.Join(candidateErr, err)
 }

@@ -236,6 +236,9 @@ spec:
                 stoppedPodUID: {type: string}
                 dataClaimName: {type: string}
                 dataClaimUID: {type: string}
+                dataBindingUID:
+                  type: string
+                  description: UID of the retained ConfigMap recording the original storage binding.
                 dataVolumeUID: {type: string}
                 dataKeyUID: {type: string}
                 resources:

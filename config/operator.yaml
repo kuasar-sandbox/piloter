@@ -6,6 +6,10 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: pilot-topology}
 rules:
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [validatingwebhookconfigurations]
+  resourceNames: [pilot-admission]
+  verbs: [get, update]
 - apiGroups: [""]
   resources: [nodes, persistentvolumes]
   verbs: [get]
@@ -27,6 +31,9 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: pilot-operator, namespace: MANAGED_NAMESPACE}
 rules:
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create]
 - apiGroups: [pilot.kuasar-sandbox.io]
   resources: [workersets, workers, workersets/finalizers, workers/finalizers, workersets/status, workers/status]
   verbs: [get, list, create, update, patch, delete]
@@ -63,17 +70,62 @@ spec:
   selector: {app.kubernetes.io/name: pilot-operator}
   ports: [{name: https, port: 443, targetPort: 9443}]
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: pilot-operator, namespace: pilot-system}
+rules:
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  verbs: [create]
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  resourceNames: [pilot-operator]
+  verbs: [get, update]
+- apiGroups: [""]
+  resources: [secrets]
+  resourceNames: [pilot-admission-tls]
+  verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: pilot-operator, namespace: pilot-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pilot-operator}
+subjects:
+- {kind: ServiceAccount, name: pilot-operator, namespace: pilot-system}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pilot-metrics, namespace: pilot-system}
+spec:
+  selector: {app.kubernetes.io/name: pilot-operator}
+  ports: [{name: metrics, port: 9090, targetPort: 9090}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: pilot-operator, namespace: pilot-system}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app.kubernetes.io/name: pilot-operator}}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: pilot-operator, namespace: pilot-system}
 spec:
-  replicas: 1
-  strategy: {type: Recreate}
+  replicas: 2
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
   selector: {matchLabels: {app.kubernetes.io/name: pilot-operator}}
   template:
     metadata: {labels: {app.kubernetes.io/name: pilot-operator}}
     spec:
       serviceAccountName: pilot-operator
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector: {matchLabels: {app.kubernetes.io/name: pilot-operator}}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -85,6 +137,10 @@ spec:
         args:
         - operator
         - --namespace=MANAGED_NAMESPACE
+        - --leader-election
+        - --rotate-admission
+        - --metrics-address=:9090
+        - --compatible-worker-images=QUALIFIED_IMAGES
         - --worker-image=WORKER_IMAGE
         - --helper-image=HELPER_IMAGE
         - --site-config=pilot-site

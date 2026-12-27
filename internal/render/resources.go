@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"net"
 	"regexp"
 	"strings"
 
@@ -166,8 +165,13 @@ type siteConfig struct {
 // lower-priority 50-platform.yaml, because the native loader replaces lists.
 func conductor(r corev1.ResourceRequirements, d Defaults, domain, fallback string) ([]byte, corev1.ResourceList, error) {
 	var site siteConfig
+	if d.Conductor != nil {
+		if err := validateFile("conductor.yaml", d.Conductor); err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := yaml.Unmarshal(d.Conductor, &site); err != nil {
-		return nil, nil, fmt.Errorf("site conductor.yaml: %w", err)
+		return nil, nil, fmt.Errorf("site conductor.yaml: invalid field type")
 	}
 	if site.API.Domain != "" && domain != "" && site.API.Domain != domain {
 		return nil, nil, fmt.Errorf("site api.domain conflicts with proxy data domain %q", domain)
@@ -182,15 +186,20 @@ func conductor(r corev1.ResourceRequirements, d Defaults, domain, fallback strin
 	if listen == "" {
 		listen = "0.0.0.0:3000"
 	}
-	host, port, err := net.SplitHostPort(listen)
-	if err != nil || port != "3000" || host == "localhost" || net.ParseIP(host).IsLoopback() {
+	if !podListener(listen, "3000") {
 		return nil, nil, fmt.Errorf("api.listen must expose port 3000 on the Pod network")
 	}
 	rl, netBudget, err := site.poolConfig(r, d.Reserve)
 	if err != nil {
 		return nil, nil, err
 	}
-	c := map[string]any{"api": map[string]any{"listen": listen, "domain": domain}, "resource_listen": rl}
+	c := map[string]any{
+		"api":             map[string]any{"listen": listen, "domain": domain},
+		"resource_listen": rl,
+		"paths":           map[string]string{"base_root": baseRoot, "run_root": runRoot, "db_path": dbPath, "config_socket": configSocket},
+		"manifest_config": manifestConfig,
+		"cluster":         map[string]any{"node_link": map[string]string{"endpoint": ""}},
+	}
 	if site.Sandbox.Boot.Overlay == "" {
 		c["sandbox"] = map[string]any{"boot": map[string]string{"overlay_diff_template": "mkfs://ext4?size=4G"}}
 	}

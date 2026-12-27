@@ -41,8 +41,8 @@ func (p *Plan) endpoints(set *v1.WorkerSet, name string) (string, error) {
 			return "", fmt.Errorf("spec.%s.serviceTemplate: %w", e.role, err)
 		}
 		for _, port := range sv.Spec.Ports {
-			if managementTarget(port, p.Pod.Spec) {
-				return "", fmt.Errorf("spec.%s.serviceTemplate: management port 9444 is private", e.role)
+			if err := validateTarget(port, p.Pod.Spec, set.Spec.Count(), sv.Spec.Type); err != nil {
+				return "", fmt.Errorf("spec.%s.serviceTemplate: port %q: %w", e.role, port.Name, err)
 			}
 		}
 		p.Services = append(p.Services, sv)
@@ -82,8 +82,8 @@ func (p *Plan) endpoints(set *v1.WorkerSet, name string) (string, error) {
 				domain = h[2:]
 				e.status.Hostname = h
 			}
-			if domain == "" {
-				return "", fmt.Errorf("proxy route needs a data domain or wildcard hostname")
+			if domain == "" || e.status.Hostname != "*."+domain {
+				return "", fmt.Errorf("proxy route needs a wildcard hostname for the data domain")
 			}
 		}
 		p.Routes = append(p.Routes, route)
@@ -93,20 +93,44 @@ func (p *Plan) endpoints(set *v1.WorkerSet, name string) (string, error) {
 
 // A Service may address the same container port by name, number or implicit
 // targetPort. None of the public endpoints may publish the operator channel.
-func managementTarget(port corev1.ServicePort, pod corev1.PodSpec) bool {
-	if port.TargetPort.Type == intstr.Int {
-		return port.TargetPort.IntVal == 9444 || port.TargetPort.IntVal == 0 && port.Port == 9444
+func validateTarget(port corev1.ServicePort, pod corev1.PodSpec, replicas int32, typ corev1.ServiceType) error {
+	if !protocolOK(port.Protocol) {
+		return fmt.Errorf("invalid protocol %q", port.Protocol)
 	}
-	for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
-		for _, c := range containers {
-			for _, target := range c.Ports {
-				if target.Name == port.TargetPort.StrVal && target.ContainerPort == 9444 {
-					return true
+	if port.NodePort != 0 && (replicas > 1 || typ == corev1.ServiceTypeClusterIP || port.NodePort < 1 || port.NodePort > 65535) {
+		return fmt.Errorf("invalid or shared nodePort")
+	}
+	target := port.TargetPort.IntVal
+	if port.TargetPort.Type == intstr.String {
+		for index, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
+			for _, c := range containers {
+				if index == 1 && (c.RestartPolicy == nil || *c.RestartPolicy != corev1.ContainerRestartPolicyAlways) {
+					continue
+				}
+				for _, p := range c.Ports {
+					proto := p.Protocol
+					if proto == "" {
+						proto = corev1.ProtocolTCP
+					}
+					if p.Name == port.TargetPort.StrVal && port.Protocol == proto {
+						if target != 0 && target != p.ContainerPort {
+							return fmt.Errorf("ambiguous named targetPort %q", p.Name)
+						}
+						target = p.ContainerPort
+					}
 				}
 			}
 		}
+		if target == 0 || port.TargetPort.StrVal == "" {
+			return fmt.Errorf("unknown named targetPort %q", port.TargetPort.StrVal)
+		}
+	} else if target == 0 {
+		target = port.Port
 	}
-	return false
+	if target < 1 || target > 65535 || target == 9444 {
+		return fmt.Errorf("invalid or private targetPort %d", target)
+	}
+	return nil
 }
 
 func (e endpoint) hostname(name string) (string, error) {
@@ -166,6 +190,11 @@ func (e endpoint) service(name, ns string) (*corev1.Service, int32, error) {
 	if s.Type == corev1.ServiceTypeExternalName || s.ExternalName != "" {
 		return nil, 0, fmt.Errorf("externalName cannot select a Worker")
 	}
+	switch s.Type {
+	case "", corev1.ServiceTypeClusterIP, corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer:
+	default:
+		return nil, 0, fmt.Errorf("invalid Service type %q", s.Type)
+	}
 	if len(s.ClusterIPs) > 0 || (s.ClusterIP != "" && s.ClusterIP != corev1.ClusterIPNone) {
 		return nil, 0, fmt.Errorf("fixed virtual IPs cannot be reused across Workers; use type ClusterIP without a fixed address")
 	}
@@ -181,8 +210,8 @@ func (e endpoint) service(name, ns string) (*corev1.Service, int32, error) {
 	remap := false
 	for i := range s.Ports {
 		port := &s.Ports[i]
-		if port.Name == "" || seen[port.Name] {
-			return nil, 0, fmt.Errorf("missing or duplicate port name %q", port.Name)
+		if len(validation.IsDNS1123Label(port.Name)) > 0 || seen[port.Name] {
+			return nil, 0, fmt.Errorf("invalid or duplicate port name %q", port.Name)
 		}
 		seen[port.Name] = true
 		if port.Protocol == "" {
@@ -210,6 +239,15 @@ func (e endpoint) service(name, ns string) (*corev1.Service, int32, error) {
 	if main == 0 {
 		main = e.listener
 		s.Ports = append(s.Ports, corev1.ServicePort{Name: e.role, Port: e.listener, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(e.listener)})
+	}
+	// Include the generated listener when checking for duplicate ports.
+	addresses := map[string]bool{}
+	for _, p := range s.Ports {
+		addr := fmt.Sprintf("%d/%s", p.Port, p.Protocol)
+		if addresses[addr] {
+			return nil, 0, fmt.Errorf("duplicate port %s", addr)
+		}
+		addresses[addr] = true
 	}
 	if s.ClusterIP == corev1.ClusterIPNone && remap {
 		return nil, 0, fmt.Errorf("headless Service cannot translate ports")
@@ -308,6 +346,9 @@ func (e endpoint) route(svc *corev1.Service, port int32, host string, replicas i
 		list, ok := refs.([]any)
 		if !ok {
 			return nil, nil, fmt.Errorf("rules[%d].backendRefs must be an array", i)
+		}
+		if len(list) > 0 && replicas > 1 {
+			return nil, nil, fmt.Errorf("rules[%d]: omit fixed backendRefs for multiple Workers", i)
 		}
 		for _, item := range list {
 			ref, _ := item.(map[string]any)

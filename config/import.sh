@@ -15,7 +15,7 @@ for role in pilot-ctl node-infra; do
  archive="$dir/$role-linux-amd64.oci.tar.gz"
  test -f "$archive"
  gzip -t "$archive"
- gzip -dc "$archive" | ctrpilot images import --digests -
+ gzip -dc "$archive" | ctrpilot images import --base-name "${ref%@*}" --digests -
  # Create a canonical name for CRI versions that only record tag references.
  if ! ctrpilot images ls -q | grep -Fxq "$ref"; then
   source=$(ctrpilot images ls | awk -v want="${ref#*@}" '$3==want {print $1;exit}')

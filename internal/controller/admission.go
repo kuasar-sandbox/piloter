@@ -18,6 +18,7 @@ import (
 	v "k8s.io/api/core/v1"
 	m "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kjson "sigs.k8s.io/json"
 )
 
 func (c *Controller) Validate(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +80,7 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 			return nil, nil
 		}
 		o := &obj{}
-		if err := json.Unmarshal(raw, &o.Object); err != nil {
+		if err := kjson.UnmarshalCaseSensitivePreserveInts(raw, &o.Object); err != nil {
 			return nil, err
 		}
 		return o, nil
@@ -93,6 +94,16 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 		return err
 	}
 	kind := r.Resource.Resource
+	if kind == "configmaps" && !operator {
+		if err := c.checkBinding(r.Operation, old, raw); err != nil {
+			return err
+		}
+		// Other ConfigMaps are not protected here. Area configuration
+		// belongs to a Worker and follows the normal ownership rules below.
+		if !workerOwned(old) && !workerOwned(raw) {
+			return nil
+		}
+	}
 	if kind == "pods" && r.SubResource == "eviction" {
 		p, err := c.get(pods, r.Name)
 		if err != nil {
@@ -124,7 +135,13 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 		if operator {
 			return nil
 		}
-		set, err := decode[v1.WorkerSet](raw)
+		if r.SubResource == "scale" {
+			// Even a legacy object with invalid templates must be stoppable.
+			if n, ok, _ := unstructured.NestedInt64(raw.Object, "spec", "replicas"); ok && n == 0 {
+				return nil
+			}
+		}
+		set, err := decodeSet(raw)
 		if err != nil {
 			return err
 		}
@@ -221,4 +238,41 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 		return fmt.Errorf("%s is managed by Pilot", kind)
 	}
 	return nil
+}
+
+func workerOwned(x *obj) bool {
+	if x == nil {
+		return false
+	}
+	ref := m.GetControllerOf(x)
+	return ref != nil && ref.APIVersion == v1.APIVersion && ref.Kind == "Worker"
+}
+
+// The binding survives Worker recreation, scale to zero and WorkerSet deletion.
+// Use the name, not mutable labels, to prevent pre-creating a forged marker.
+func (c scope) checkBinding(op av.Operation, old, raw *obj) error {
+	x := old
+	if x == nil {
+		x = raw
+	}
+	if x == nil {
+		return nil
+	}
+	id := render.StorageOwner(x.GetName())
+	if !strings.HasPrefix(x.GetName(), "bound-") || id == "" {
+		return nil
+	}
+	if op == av.Delete {
+		live, err := c.list(sets, "")
+		if err != nil {
+			return err
+		}
+		for i := range live {
+			if string(live[i].GetUID()) == id {
+				return fmt.Errorf("retained binding belongs to WorkerSet %s", live[i].GetName())
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("retained binding is managed by Pilot")
 }

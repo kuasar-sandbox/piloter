@@ -4,7 +4,7 @@
 
 ## 运行
 
-在仓库根目录执行。需要 Python 3.9 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
+在仓库根目录执行。四组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
 
 ```sh
 mkdir -p bin

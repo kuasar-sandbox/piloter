@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/json"
 	"reflect"
 	"slices"
+	"sync/atomic"
 
 	pilot "github.com/kuasar-sandbox/piloter/api/v1alpha1"
 	"github.com/kuasar-sandbox/piloter/internal/management"
@@ -64,6 +65,10 @@ type Controller struct {
 	Namespace, HelperImage, OperatorUser string
 	Defaults                             render.Defaults
 	SiteConfig, SiteSecret               string
+	CompatibleImages                     []string
+	metrics                              telemetry
+	Leader                               atomic.Bool
+	Events                               bool
 }
 type scope struct {
 	*Controller
@@ -184,6 +189,9 @@ func (c scope) status(r resource, v *obj, s any) error {
 	cp := v.DeepCopy()
 	cp.Object["status"] = target
 	_, err := c.api(r).UpdateStatus(c.ctx, cp, meta.UpdateOptions{})
+	if err == nil {
+		c.recordTransition(v, cp)
+	}
 	return err
 }
 func (c scope) owned(r resource, v, parent *obj) (*obj, error) {

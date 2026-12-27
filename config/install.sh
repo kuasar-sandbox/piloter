@@ -12,12 +12,26 @@ if existing=$(kubectl -n pilot-system get deployment pilot-operator --ignore-not
    echo "Existing installation manages $oldns. Refusing to orphan its Workers." >&2
    exit 1
  fi
+ oldworker=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--worker-image=//p')
+ oldpins=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--compatible-worker-images=//p')
  oldhelper=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--helper-image=//p')
 else
  exit 1
 fi
 helper=${HELPER_IMAGE:-${oldhelper:-$PILOT_IMAGE}}
-for image in "$PILOT_IMAGE" "$WORKER_IMAGE" "$helper"; do
+# Registry mirrors can rename the repository but must preserve the manifests.
+if [ -s images.env ]; then
+ expected_worker=$(sed -n 's/^WORKER_IMAGE=.*@//p' images.env)
+ expected_operator=$(sed -n 's/^PILOT_IMAGE=.*@//p' images.env)
+ if [ "${WORKER_IMAGE##*@}" != "$expected_worker" ] || [ "${PILOT_IMAGE##*@}" != "$expected_operator" ]; then
+  echo "Image pair differs from the qualified release. Use the matching installation archive." >&2
+  exit 1
+ fi
+fi
+pins=$(printf '%s\n' "$oldworker" "$oldpins" "${COMPATIBLE_WORKER_IMAGES:-}" | tr ',' '\n' | awk -v current="$WORKER_IMAGE" 'NF && $0 != current && !seen[$0]++{print}' | paste -sd, -)
+case "$pins" in *[!a-zA-Z0-9._:@/,-]*) echo "Invalid compatibility list" >&2; exit 1;; esac
+for image in "$PILOT_IMAGE" "$WORKER_IMAGE" "$helper" $(echo "$pins" | tr ',' ' '); do
+ printf '%s\n' "$image" | grep -Eq '^[a-zA-Z0-9._:/-]+@sha256:[0-9a-f]{64}$' || { echo "Use a pinned image with a qualified manifest digest" >&2; exit 1; }
  case "$image" in *[!a-zA-Z0-9._:@/-]*) echo "Invalid image name" >&2; exit 1;; esac
 done
 umask 077
@@ -33,8 +47,13 @@ if ! kubectl get secret pilot-admission-tls -n pilot-system >/dev/null 2>&1; the
   -subj /CN=pilot-admission.pilot-system.svc -addext subjectAltName=DNS:pilot-admission.pilot-system.svc
  kubectl create secret tls pilot-admission-tls -n pilot-system --cert="$tmp/tls.crt" --key="$tmp/tls.key"
 fi
-ca=$(kubectl get secret pilot-admission-tls -n pilot-system -o 'jsonpath={.data.tls\.crt}')
-test -n "$ca"
-sed -e "s|MANAGED_NAMESPACE|$ns|g" -e "s|PILOT_IMAGE|$PILOT_IMAGE|g" -e "s|HELPER_IMAGE|$helper|g" -e "s|WORKER_IMAGE|$WORKER_IMAGE|g" operator.yaml | kubectl apply -f -
+sed -e "s|QUALIFIED_IMAGES|$pins|g" -e "s|MANAGED_NAMESPACE|$ns|g" -e "s|PILOT_IMAGE|$PILOT_IMAGE|g" -e "s|HELPER_IMAGE|$helper|g" -e "s|WORKER_IMAGE|$WORKER_IMAGE|g" operator.yaml | kubectl apply -f -
 kubectl rollout status deployment/pilot-operator -n pilot-system --timeout=180s
+# Read one Secret version, including the old or staged trust anchor.
+kubectl get secret pilot-admission-tls -n pilot-system -o 'go-template={{with index .data "previous.crt"}}{{.}}{{end}}{{"\n"}}{{index .data "tls.crt"}}{{"\n"}}{{with index .data "next.crt"}}{{.}}{{end}}{{"\n"}}' >"$tmp/chain"
+while read -r pair; do
+ [ -z "$pair" ] || printf '%s' "$pair" | openssl base64 -d -A
+done <"$tmp/chain" >"$tmp/trust"
+ca=$(openssl base64 -A -in "$tmp/trust")
+test -n "$ca"
 sed -e "s|MANAGED_NAMESPACE|$ns|g" -e "s|CA_BUNDLE|$ca|g" admission.yaml | kubectl apply -f -

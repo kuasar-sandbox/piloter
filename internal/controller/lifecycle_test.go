@@ -239,11 +239,14 @@ func TestRetryEgressWhileUnready(t *testing.T) {
 	i, _ := lifecycleFixture(t)
 	i.areas = "current"
 	s := &i.w.Status
-	if retryEgress(s, i.areas) {
+	if retryEgress(s, i.areas, i.areas) {
 		t.Fatal("reloaded before initial startup")
 	}
+	if !retryEgress(s, i.areas, "failed-initial-revision") {
+		t.Fatal("an updated first policy should be retried before first Ready")
+	}
 	s.Egress.AppliedAreasRevision = "old"
-	if !retryEgress(s, i.areas) {
+	if !retryEgress(s, i.areas, i.areas) {
 		t.Fatal("failed to notice new configuration")
 	}
 	i.p.SetAnnotations(map[string]string{prefix + "runtime-secret": "missing"})
@@ -251,7 +254,7 @@ func TestRetryEgressWhileUnready(t *testing.T) {
 		t.Fatal("unconfirmed reload marked ready")
 	}
 	s.Egress.AppliedAreasRevision = i.areas
-	if !retryEgress(s, i.areas) {
+	if !retryEgress(s, i.areas, i.areas) {
 		t.Fatal("failed reload must be retried")
 	}
 }
@@ -261,18 +264,10 @@ func TestRetirementWaitsForDetachedVolumeAndRetainsClaim(t *testing.T) {
 	i.w.Spec.DesiredState = "Retired"
 	s := &i.w.Status
 	s.StoppedPodUID = s.AuthorizedPodUID
-	s.DataVolumeUID = "volume-id"
-	s.DataClaimUID, s.DataClaimName = "claim-id", "data-set-0"
 	if err := i.remove(pods, i.p); err != nil {
 		t.Fatal(err)
 	}
-	claim := newObject("PersistentVolumeClaim", s.DataClaimName, pvc)
-	claim.SetUID(s.DataClaimUID)
-	claim.SetLabels(i.labels())
-	claim.Object["spec"] = map[string]any{"volumeName": "volume"}
-	if _, err := i.create(pvc, claim); err != nil {
-		t.Fatal(err)
-	}
+	retainedVolume(t, i)
 	at := gvr("storage.k8s.io", "v1", "volumeattachments")
 	attachment := newObject("VolumeAttachment", "attached", at)
 	attachment.Object["spec"] = map[string]any{"source": map[string]any{"persistentVolumeName": "volume"}}

@@ -103,6 +103,7 @@ type WorkerStatus struct {
 	AuthorizedPodUID   types.UID                   `json:"authorizedPodUID,omitempty"`
 	StoppedPodUID      types.UID                   `json:"stoppedPodUID,omitempty"`
 	DataVolumeUID      types.UID                   `json:"dataVolumeUID,omitempty"`
+	DataBindingUID     types.UID                   `json:"dataBindingUID,omitempty"`
 	DataKeyUID         types.UID                   `json:"dataKeyUID,omitempty"`
 	ObservedGeneration int64                       `json:"observedGeneration,omitempty"`
 	CurrentRevision    string                      `json:"currentRevision,omitempty"`
