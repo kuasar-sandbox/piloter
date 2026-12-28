@@ -80,7 +80,7 @@ def main():
         "metadata": {"name": "second-writer"},
         "spec": {"containers": [{"name": "other", "image": "example.invalid/other"}],
                  "volumes": [{"name": "data", "persistentVolumeClaim": {
-                     "claimName": "data-" + lab.uid(lab.get(lab.LAB)) + "-0"}}]},
+                     "claimName": lab.get(lab.WORKERS + "/lab-0")["status"]["dataClaimName"]}}]},
     }, (500,))
     print("during outage unrelated writes passed, managed deletion, eviction and PVC claim failed closed")
 

@@ -14,7 +14,7 @@ import (
 )
 
 // Retained resources outlive their Worker and are keyed by WorkerSet UID.
-var slotName = regexp.MustCompile(`^(data|bound)-([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})-[0-9]+$`)
+var slotName = regexp.MustCompile(`^(data|bound)-([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})-[0-9]+(-[0-9a-f]{24})?(-history|-retired)?$`)
 
 func StorageOwner(name string) string {
 	if parts := slotName.FindStringSubmatch(name); parts != nil {
@@ -24,6 +24,9 @@ func StorageOwner(name string) string {
 }
 
 func validateClaim(s v.PersistentVolumeClaimSpec) error {
+	if s.DataSource != nil || s.DataSourceRef != nil || s.VolumeName != "" {
+		return fmt.Errorf("new data claims cannot use pre-bound volumes, snapshots or clones")
+	}
 	if len(s.AccessModes) == 0 {
 		return fmt.Errorf("accessModes must allow writes")
 	}

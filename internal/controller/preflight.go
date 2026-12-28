@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	m "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	kjson "sigs.k8s.io/json"
 )
 
@@ -49,21 +51,72 @@ func (g *group) validateInput() error {
 	return render.Validate(g.set, g.defaults)
 }
 
-// Validate the fully assembled replacement before changing the desired
-// revision. A different name avoids colliding with the serving Pod. The
-// existing claim, service account, namespace and admission policies are real.
-func (g *group) preflight(x *obj, w *v1.Worker) error {
+// A new ordinal has no Worker UID, account or data generation yet. Check
+// the complete template using synthetic identities, without reserving any
+// resources. Existing Workers always use their own real identities.
+func (g *group) preflightNew(k int32) error {
+	x := newObject("Worker", fmt.Sprintf("%s-%d", g.set.Name, k), workers)
+	x.SetNamespace(g.Namespace)
+	x.SetUID(types.UID(fmt.Sprintf("%s-%d", g.set.UID, k)))
+	bind(x, g.parent)
+	w := &v1.Worker{ObjectMeta: m.ObjectMeta{Name: x.GetName(), Namespace: g.Namespace, UID: x.GetUID()},
+		Spec: v1.WorkerSpec{Ordinal: k, RevisionName: g.version}}
 	i := instance{group: g, x: x, w: w}
-	p, err := render.Build(g.set, w.Spec.Ordinal, g.defaults)
+	return i.checkCandidate(true, true, false)
+}
+
+func (g *group) preflight(x *obj, w *v1.Worker) error {
+	action, _, err := g.planChange(x, w)
 	if err != nil {
 		return err
 	}
-	candidate, err := i.podObject(p, i.runtimeSecretName())
+	// Storage planning may temporarily select the proposed claim. Never
+	// expose that provisional identity to the live Worker or write status.
+	copy := *w
+	i := instance{group: g, x: x, w: &copy}
+	renewal := w.Status.Update != nil && w.Status.Update.Renewal
+	return i.checkCandidate(false, action == "Retire", action != "None" || renewal)
+}
+
+func (i *instance) checkCandidate(fresh, replace, checkPlacement bool) error {
+	p, err := render.Build(i.set, i.w.Spec.Ordinal, i.defaults)
+	if err != nil {
+		return err
+	}
+	if err = i.preflightStorage(replace); err != nil {
+		return err
+	}
+	// Include generated TLS, token, key and instance override in size and
+	// admission checks. A synthetic key has the exact persisted key length.
+	runtime, err := i.runtimeSecretObject(p, bytes.Repeat([]byte("a"), 64))
+	if err != nil {
+		return err
+	}
+	// Use a distinct name to avoid colliding with an existing attempt.
+	runtime.SetName(i.id() + "-check")
+	bind(runtime, i.x)
+	dry := m.CreateOptions{DryRun: []string{m.DryRunAll}, FieldValidation: m.FieldValidationStrict}
+	accepted, err := i.api(secrets).Create(i.ctx, runtime, dry)
+	if err != nil {
+		// Avoid copying an admission response containing Secret data into status.
+		return fmt.Errorf("runtime Secret dry-run rejected for %s", i.w.Name)
+	}
+	if accepted.Object["immutable"] != true || digest(accepted.Object["data"]) != digest(runtime.Object["data"]) {
+		return fmt.Errorf("runtime Secret changed by admission for %s", i.w.Name)
+	}
+	candidate, err := i.podObject(p, runtime.GetName())
 	if err != nil {
 		return err
 	}
 	candidate.SetName(i.id() + "-check")
-	result, err := g.api(pods).Create(g.ctx, candidate, m.CreateOptions{DryRun: []string{m.DryRunAll}, FieldValidation: m.FieldValidationStrict})
+	if fresh {
+		// A dry-run ServiceAccount is not persisted. Exercise Pod admission
+		// against the namespace's default account with automount disabled.
+		if err = unstructured.SetNestedField(candidate.Object, "default", "spec", "serviceAccountName"); err != nil {
+			return err
+		}
+	}
+	result, err := i.api(pods).Create(i.ctx, candidate, dry)
 	if err != nil {
 		return fmt.Errorf("replacement Pod dry-run: %w", err)
 	}
@@ -71,21 +124,30 @@ func (g *group) preflight(x *obj, w *v1.Worker) error {
 	if err != nil {
 		return err
 	}
-	if len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Name != "worker" || pod.Spec.Containers[0].Image != g.image ||
+	if len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Name != "worker" || pod.Spec.Containers[0].Image != i.image ||
 		!equality.Semantic.DeepEqual(pod.Spec.Containers[0].Resources, p.Pod.Spec.Containers[0].Resources) {
 		return fmt.Errorf("replacement Pod admission changed the worker image or resource budget")
 	}
+	if err = i.validateDataMount(pod); err != nil {
+		return err
+	}
 	for _, svc := range p.Services {
-		svc.Spec.Selector[workerID] = string(w.UID)
-		svc.Spec.Selector[setID] = string(g.set.UID)
+		svc.Spec.Selector[workerID] = string(i.w.UID)
+		svc.Spec.Selector[setID] = string(i.set.UID)
 		if err := i.checkEndpoint(services, encode(svc)); err != nil {
 			return err
 		}
 	}
 	for _, route := range p.Routes {
-		if err := i.checkEndpoint(routes, route); err != nil {
+		if err := i.checkEndpoint(routes, route.DeepCopy()); err != nil {
 			return err
 		}
+	}
+	if err = i.checkIngress(p); err != nil {
+		return err
+	}
+	if checkPlacement && i.w.Status.NodeUID != "" {
+		return i.checkPlacement(pod, replace)
 	}
 	return nil
 }

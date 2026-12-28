@@ -35,9 +35,9 @@ def endpoint(pod, address, role):
 
 
 def provision(group, ordinal):
-    claim = f"data-{it.uid(group)}-{ordinal}"
+    claim = "data-" + it.slot(f"{group['metadata']['name']}-{ordinal}")
     path = it.CORE + "/persistentvolumeclaims/" + claim
-    name = f"storage-{group['metadata']['name']}-{ordinal}"
+    name = "storage-" + claim[5:]
     it.create("/api/v1/persistentvolumes", {"metadata": {"name": name}, "spec": {
         "capacity": {"storage": "200Gi"}, "accessModes": ["ReadWriteOnce"],
         "csi": {"driver": "test.example.com", "volumeHandle": name},
@@ -104,7 +104,7 @@ def sidecar_exit(agents, operator_tls):
     fixture["metadata"]["name"] = "aux"
     fixture["spec"]["replicas"] = 1
     fixture["spec"]["template"]["spec"]["containers"] = [
-        {"name": "monitor", "image": "example.invalid/monitor:v1"}]
+        {"name": "monitor", "image": "example.invalid/monitor" + it.DIGEST}]
     it.create(it.CORE + "/secrets", {
         "metadata": {"name": "private-site", "labels": {it.PREFIX + "site": "true"}},
         "stringData": {"manifest.yaml": "example: secret"},
@@ -119,6 +119,8 @@ def sidecar_exit(agents, operator_tls):
     assert base64.b64decode(payload) == b"example: secret"
     provision(group, 0)
     start(agents, pod, 79)
+    slices = [endpoint(pod, it.BACKEND_IP, role) for role in ("api", "proxy")]
+    it.wait("serve aux", lambda: available("aux-0"))
     service = it.SERVICES + "/aux-0-api"
     assert it.get(service)["metadata"]["annotations"].get("example.org/policy") == "selected"
     it.patch(it.SETS + "/aux", {"spec": {"api": {"serviceTemplate": {
@@ -127,8 +129,9 @@ def sidecar_exit(agents, operator_tls):
             lambda: "example.org/policy" not in it.get(service)["metadata"]["annotations"])
     assert it.uid(it.get(it.BOUND)) == it.uid(pod)
     print("explicit Secret overrides site default, removing Service annotations preserves Pod")
+    it.wait("hot change fully verified", lambda: not it.get(it.WORKERS + "/aux-0")["status"].get("update"))
     status = it.get(it.BOUND)["status"]["containerStatuses"][0]
-    monitor = {"name": "monitor", "image": "example.invalid/monitor:v1", "ready": True,
+    monitor = {"name": "monitor", "image": "example.invalid/monitor" + it.DIGEST, "ready": True,
                "imageID": "test://monitor", "containerID": "containerd://monitor", "restartCount": 0,
                "state": {"running": {"startedAt": "2024-01-01T00:00:00Z"}}}
 
@@ -143,6 +146,8 @@ def sidecar_exit(agents, operator_tls):
             "conditions": [{"type": "Ready", "status": "False"}],
         }})
 
+    for path in slices:
+        it.request("DELETE", path)
     terminate(status, 137, "Running")
     it.wait("kubelet asked to stop companion", lambda: it.get(it.BOUND)["metadata"].get("deletionTimestamp"))
     it.patch(it.WORKERS + "/aux-0", {"metadata": {"annotations": {it.PREFIX + "maintenance": "true"}}})
@@ -154,15 +159,14 @@ def sidecar_exit(agents, operator_tls):
                expect=(200, 202, 404), tls=operator_tls)
     it.wait("maintenance after companion exit", lambda: it.reason("aux-0") == "Maintenance")
     backup(group, pod)
-    it.request("DELETE", it.SETS + "/aux")
-    it.wait("release after companion exit", lambda: it.get(it.SETS + "/aux") is None)
+    it.request("DELETE", it.SETS + "/aux", expect=(403,))
     print("worker exit requested companion shutdown and retirement waited for both records")
 
 
 def main():
     it.start_api()
     process = it.operator(webhook=True)
-    it.create("/api/v1/nodes", {"metadata": {"name": "source"}})
+    it.create("/api/v1/nodes", {"metadata": {"name": "source", "labels": {"example.com/kvm": "yes"}}})
     it.node_ready("True")
     fixture = it.lab()
     fixture["spec"]["egress"] = {"areas": [{"vni": 8}]}
@@ -173,13 +177,13 @@ def main():
     with ExitStack() as agents:
         provision(group, 0)
         provision(group, 1)
-        low_calls, _ = start(agents, low, 71, ready=False)
+        low_calls, _ = start(agents, low, 71)
         for role in ("api", "proxy"):
             endpoint(low, it.BACKEND_IP, role)
         high_calls, finish = start(agents, high, 72)
         high_slices = [endpoint(high, it.BACKEND_IP, role) for role in ("api", "proxy")]
         it.wait("two Workers available", lambda: it.get(it.LAB)["status"].get("readyReplicas") == 2)
-        mark = it.CORE + "/configmaps/bound-" + it.uid(group) + "-1"
+        mark = it.CORE + "/configmaps/bound-" + it.slot("lab-1")
         it.request("DELETE", mark, expect=(403,))
         assert it.get(mark)["immutable"]
         assert it.uid(it.get(mark)) == it.get(it.WORKERS + "/lab-1")["status"]["dataBindingUID"]
@@ -191,15 +195,16 @@ def main():
         old_target = it.get(worker)["spec"]["revisionName"]
         update(7)
         deadline = time.monotonic() + 20
-        while it.get(worker)["spec"]["revisionName"] == old_target:
+        while not it.get(worker)["status"].get("update"):
             assert time.monotonic() < deadline, "target was not assigned"
             time.sleep(0.01)
         it.request("DELETE", SLICES + "/lab-0-proxy")
         it.wait("Proxy loss observed", lambda: not available("lab-0"))
         assert available("lab-1") and "/drain" not in high_calls
 
-        # Placement fields are intentionally outside the content revision.
-        # Change one after dispatch and verify admission is repeated.
+        # Cancel the prepared operation before testing invalid placement.
+        update(8)
+        it.wait("undo blocked update", lambda: not it.get(worker)["status"].get("update"))
         def tolerations(value):
             it.patch(it.LAB, {"spec": {"template": {"spec": {"tolerations": value}}}})
 
@@ -225,6 +230,7 @@ def main():
         assert "/drain" not in high_calls and "/drain" not in low_calls
         print("live peer loss and late candidate rejection prevented drain, old backends restored")
         tolerations(None)
+        update(7)
         it.wait("A to B high ordinal draining", lambda: it.reason("lab-1") == "Draining")
         assert "/drain" not in low_calls
         finish.set()
@@ -253,9 +259,10 @@ def main():
 
         update(6)
         worker = it.WORKERS + "/lab-0"
-        it.wait("C supersedes B on the in-flight ordinal",
-                lambda: it.get(worker)["spec"]["revisionName"]
-                != it.get(it.WORKERS + "/lab-1")["spec"]["revisionName"])
+        frozen = it.get(worker)["status"]["update"]
+        assert frozen["targetRevision"] == it.get(it.WORKERS + "/lab-1")["spec"]["revisionName"]
+        it.wait("C queued", lambda: it.get(it.LAB)["status"]["updateRevision"] != frozen["targetRevision"])
+        assert it.get(worker)["status"]["update"]["operationID"] == frozen["operationID"]
         it.stop(process)
         previous = low_calls.count("/drain")
         it.operator(webhook=True)

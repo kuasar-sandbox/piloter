@@ -4,12 +4,12 @@
 
 Use [backup.py](../hack/backup.py) during a single maintenance window. It creates a data archive, authenticates a receipt, restores a rehearsal copy to a new directory, and checks restored files. Kubernetes access is read-only. The tool never rebinds storage, edits a finalizer, starts a Worker, rotates a key or replaces the original directory.
 
-**Scope**. The WorkerSet, Worker, last stopped Pod, PVC, PV, key Secret, immutable binding ConfigMap and serving ControllerRevision must retain their recorded identities. A scale-down and recreation of the Worker, even with the same ordinal, is a different recovery case. A missing exit record, lost key, replacement volume or conflicting identity needs a separate recovery and fencing decision. Leave the Worker stopped and preserve the evidence.
+The WorkerSet, Worker, last stopped Pod, PVC, PV, key Secret, immutable binding ConfigMap and serving ControllerRevision must retain their recorded identities. A scale-down and recreation of the Worker, even with the same ordinal, is a different recovery case. A missing exit record, lost key, replacement volume or conflicting identity needs a separate recovery and fencing decision. Leave the Worker stopped and preserve the evidence.
 
 ## Prepare
 
 1. Reserve a maintenance window. Prevent other operators and automation from resuming, scaling, reconfiguring or deleting this WorkerSet while the backup is in progress.
-2. Request maintenance. Wait for the authenticated drain and seal, then for the exact authorized Pod to terminate and storage to detach.
+2. Request maintenance. With manual drain policy, inspect the Worker's update and issue [the drain command](../README.md#retirement-and-bootstrap) in `WaitingForDrain` before running the wait command. Wait for authenticated drain, seal, termination of the authorized Pod and storage detachment.
 
    ```sh
    kubectl -n research annotate worker lab-0 pilot.kuasar-sandbox.io/maintenance=true --overwrite
@@ -17,7 +17,7 @@ Use [backup.py](../hack/backup.py) during a single maintenance window. It create
      --for='jsonpath={.status.conditions[?(@.type=="Ready")].reason}=Maintenance'
    ```
 
-3. Use a trusted Linux recovery host with Python 3.10+, GNU tar supporting sparse files, ACLs and xattrs, and kubectl pointing at the intended cluster. Grant read access to the named Worker, WorkerSet, ControllerRevision, PVC, PV, binding ConfigMap, key Secret and site inputs. Local volumes also require access to the original Node object. Listing Pods in the namespace and VolumeAttachments across the cluster is required.
+3. Use a trusted Linux recovery host with Python 3.10+, GNU tar supporting sparse files, ACLs and xattrs, and kubectl pointing at the intended cluster. Grant read access to the named Worker, WorkerSet, ControllerRevision, PVC, PV, binding and first-permit ConfigMaps, key Secret and frozen site Secret. Local volumes also require access to the original Node object. Listing Pods in the namespace and VolumeAttachments across the cluster is required.
 4. Obtain the offline filesystem root corresponding to the original `/var/lib/node-infra` through the storage administrator. For local storage use the original node and path. For CSI use an approved offline export or consistent snapshot after detachment. Check the volume handle and snapshot lineage independently. Keep the source read-only. Never create a second consumer Pod or attach a live volume.
 5. Keep backup and staging directories on encrypted, access-controlled storage, outside the data root. **The tar archive contains sensitive business data in plaintext.** Save the original database key and sensitive site inputs separately in the approved secret backup system. Protect kubectl credentials, disable shell tracing and restrict filesystem access. The tool does not export Secret contents.
 
@@ -37,7 +37,9 @@ python3 hack/backup.py verify -n research --worker lab-0 \
   --data "$scratch" --backup "$point"
 ```
 
-Pass the operator's `--site-config` and `--site-secret` defaults to all three commands if they differ from `pilot-site` and the empty string. Use `--site-config=''` if no default ConfigMap is installed. Explicit WorkerSet references take precedence. The tool checks the effective files against the serving revision.
+Complete the archive before confirming retirement. The tool follows `status.dataClaimName` and checks `activeDataGeneration`, the image digest, original binding and first permit receipt against the stopped execution. A pending switch blocks backup. A retained PVC alone cannot reproduce this evidence after the Worker or revision is deleted. Recovery is limited to the original image and generation. Never seed another version from the archive.
+
+New revisions use the immutable `data.siteSecret` snapshot. For legacy revisions, pass the operator's `--site-config` and `--site-secret` defaults to all three commands if they differ from `pilot-site` and the empty string. Use `--site-config=''` if no default ConfigMap is installed. Explicit WorkerSet references take precedence. The tool checks the effective files against the serving revision.
 
 - `create` checks maintenance, original Kubernetes UIDs, stopped Pod evidence, absence of claim users and attachments, and the volume's `.pilot-identity`. It takes the same nonblocking directory lock as node-infra, then writes `data.tar` and compares it with the original data. The final `receipt.json` records object identities, site references, image, key check value, inventory and archive digests, and an HMAC computed with the original key. An incomplete archive without a valid receipt must be discarded under the site's data retention policy.
 - `rehearse` verifies the receipt and archive before extracting to new scratch space. It checks identity, file content, ownership, modes, links and extended attributes. It refuses an existing destination. Keep the copy isolated from workloads and remove it through the approved retention process after the drill.

@@ -22,7 +22,12 @@ type WorkerSet struct {
 	Status            WorkerSetStatus `json:"status,omitempty"`
 }
 
+type UpdateStrategy struct {
+	DrainPolicy string `json:"drainPolicy,omitempty"`
+}
+
 type WorkerSetSpec struct {
+	UpdateStrategy      UpdateStrategy                `json:"updateStrategy,omitempty"`
 	Replicas            *int32                        `json:"replicas,omitempty"`
 	Image               string                        `json:"image,omitempty"`
 	Resources           corev1.ResourceRequirements   `json:"resources,omitempty"`
@@ -74,6 +79,8 @@ type Pool struct {
 }
 
 type WorkerSetStatus struct {
+	ActiveOperationID  string             `json:"activeOperationID,omitempty"`
+	ActiveWorker       string             `json:"activeWorker,omitempty"`
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	Replicas           int32              `json:"replicas"`
 	ReadyReplicas      int32              `json:"readyReplicas"`
@@ -98,26 +105,59 @@ type WorkerSpec struct {
 	DesiredState string `json:"desiredState"`
 }
 
+// WorkerUpdate is a durable per-ordinal operation. A restarted controller
+// must never reinterpret a request made for another execution or revision.
+type WorkerUpdate struct {
+	OperationID          string            `json:"operationID"`
+	SourceRevision       string            `json:"sourceRevision"`
+	TargetRevision       string            `json:"targetRevision"`
+	SourcePodUID         types.UID         `json:"sourcePodUID,omitempty"`
+	SourceDataGeneration string            `json:"sourceDataGeneration,omitempty"`
+	TargetReplicas       int32             `json:"targetReplicas"`
+	RequiredAction       string            `json:"requiredAction"`
+	Actions              map[string]string `json:"actions,omitempty"`
+	Phase                string            `json:"phase"`
+	Shrink               bool              `json:"shrink,omitempty"`
+	Maintenance          bool              `json:"maintenance,omitempty"`
+	Renewal              bool              `json:"renewal,omitempty"`
+	Confirmed            bool              `json:"confirmed,omitempty"`
+	TargetGranted        bool              `json:"targetGranted,omitempty"`
+	Committed            bool              `json:"committed,omitempty"`
+	BootstrapPodUID      types.UID         `json:"bootstrapPodUID,omitempty"`
+	Bootstrapped         bool              `json:"bootstrapped,omitempty"`
+	Started              bool              `json:"started,omitempty"`
+}
+
 type WorkerStatus struct {
-	ContainerID        string                      `json:"containerID,omitempty"`
-	AuthorizedPodUID   types.UID                   `json:"authorizedPodUID,omitempty"`
-	StoppedPodUID      types.UID                   `json:"stoppedPodUID,omitempty"`
-	DataVolumeUID      types.UID                   `json:"dataVolumeUID,omitempty"`
-	DataBindingUID     types.UID                   `json:"dataBindingUID,omitempty"`
-	DataKeyUID         types.UID                   `json:"dataKeyUID,omitempty"`
-	ObservedGeneration int64                       `json:"observedGeneration,omitempty"`
-	CurrentRevision    string                      `json:"currentRevision,omitempty"`
-	PodRef             *corev1.ObjectReference     `json:"podRef,omitempty"`
-	NodeName           string                      `json:"nodeName,omitempty"`
-	NodeUID            types.UID                   `json:"nodeUID,omitempty"`
-	DataClaimName      string                      `json:"dataClaimName,omitempty"`
-	DataClaimUID       types.UID                   `json:"dataClaimUID,omitempty"`
-	Resources          corev1.ResourceRequirements `json:"resources,omitempty"`
-	Allocatable        corev1.ResourceList         `json:"allocatable,omitempty"`
-	API                EndpointStatus              `json:"api,omitempty"`
-	Proxy              EndpointStatus              `json:"proxy,omitempty"`
-	Egress             EgressStatus                `json:"egress,omitempty"`
-	Conditions         []metav1.Condition          `json:"conditions,omitempty"`
+	Update               *WorkerUpdate               `json:"update,omitempty"`
+	ActiveDataGeneration string                      `json:"activeDataGeneration,omitempty"`
+	DataImageDigest      string                      `json:"dataImageDigest,omitempty"`
+	PreviousData         *DataIdentity               `json:"previousData,omitempty"`
+	DataWriterUIDs       []types.UID                 `json:"dataWriterUIDs,omitempty"`
+	LastOperationID      string                      `json:"lastOperationID,omitempty"`
+	BootstrapRequired    bool                        `json:"bootstrapRequired,omitempty"`
+	PermitIssued         bool                        `json:"permitIssued,omitempty"`
+	SealedPodUID         types.UID                   `json:"sealedPodUID,omitempty"`
+	PodHash              string                      `json:"podHash,omitempty"`
+	ContainerID          string                      `json:"containerID,omitempty"`
+	AuthorizedPodUID     types.UID                   `json:"authorizedPodUID,omitempty"`
+	StoppedPodUID        types.UID                   `json:"stoppedPodUID,omitempty"`
+	DataVolumeUID        types.UID                   `json:"dataVolumeUID,omitempty"`
+	DataBindingUID       types.UID                   `json:"dataBindingUID,omitempty"`
+	DataKeyUID           types.UID                   `json:"dataKeyUID,omitempty"`
+	ObservedGeneration   int64                       `json:"observedGeneration,omitempty"`
+	CurrentRevision      string                      `json:"currentRevision,omitempty"`
+	PodRef               *corev1.ObjectReference     `json:"podRef,omitempty"`
+	NodeName             string                      `json:"nodeName,omitempty"`
+	NodeUID              types.UID                   `json:"nodeUID,omitempty"`
+	DataClaimName        string                      `json:"dataClaimName,omitempty"`
+	DataClaimUID         types.UID                   `json:"dataClaimUID,omitempty"`
+	Resources            corev1.ResourceRequirements `json:"resources,omitempty"`
+	Allocatable          corev1.ResourceList         `json:"allocatable,omitempty"`
+	API                  EndpointStatus              `json:"api,omitempty"`
+	Proxy                EndpointStatus              `json:"proxy,omitempty"`
+	Egress               EgressStatus                `json:"egress,omitempty"`
+	Conditions           []metav1.Condition          `json:"conditions,omitempty"`
 }
 
 type EndpointStatus struct {

@@ -61,7 +61,7 @@ func protected(x *obj) map[string]string {
 		}
 	}
 	for k, v := range x.GetAnnotations() {
-		if strings.HasPrefix(k, prefix) && k != maintenance {
+		if strings.HasPrefix(k, prefix) && k != maintenance && !(k == actionKey && x.GetKind() == "Worker") {
 			fields["a"+k] = v
 		}
 	}
@@ -116,7 +116,7 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 	}
 	if kind == "workersets" {
 		if r.Operation == av.Delete {
-			return nil
+			return c.emptySet(old)
 		}
 		if r.SubResource == "scale" {
 			parent, err := c.get(sets, r.Name)
@@ -127,6 +127,7 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 			if !ok {
 				return fmt.Errorf("invalid Scale")
 			}
+			old = parent.DeepCopy()
 			parent.Object["spec"].(map[string]any)["replicas"] = spec["replicas"]
 			raw = parent
 		} else if !operator && !reflect.DeepEqual(protected(old), protected(raw)) {
@@ -134,6 +135,11 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 		}
 		if operator {
 			return nil
+		}
+		if old != nil {
+			if err := c.checkScale(old, raw); err != nil {
+				return err
+			}
 		}
 		if r.SubResource == "scale" {
 			// Even a legacy object with invalid templates must be stoppable.
@@ -158,6 +164,15 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 			return nil
 		}
 		if r.Operation == av.Update && old != nil && raw != nil && reflect.DeepEqual(old.Object["spec"], raw.Object["spec"]) && reflect.DeepEqual(protected(old), protected(raw)) && reflect.DeepEqual(old.GetOwnerReferences(), raw.GetOwnerReferences()) {
+			if a := raw.GetAnnotations()[actionKey]; a != "" && old.GetAnnotations()[actionKey] != a {
+				w, err := decode[v1.Worker](old)
+				if err != nil {
+					return err
+				}
+				if !validAction(w.Status.Update, a) {
+					return fmt.Errorf("wrong operation ID or phase; inspect worker.status.update")
+				}
+			}
 			if a := raw.GetAnnotations()[maintenance]; a == "" || a == "true" || a == "false" {
 				return nil
 			}
@@ -215,9 +230,38 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 			}
 		}
 	}
+	// The volume binder and provisioner must be able to update the
+	// binding, finalizers and annotations on the original claim.
+	if kind == "persistentvolumeclaims" && r.Operation == av.Update && old != nil && raw != nil &&
+		reflect.DeepEqual(protected(old), protected(raw)) && reflect.DeepEqual(old.GetOwnerReferences(), raw.GetOwnerReferences()) {
+		return nil
+	}
 	if !operator && (managed(old) || managed(raw)) {
 		if r.Operation == av.Delete && old != nil && kind != "pods" {
 			ref := m.GetControllerOf(old)
+			if ref == nil && (kind == "persistentvolumeclaims" || kind == "secrets") && render.StorageOwner(old.GetName()) == old.GetLabels()[setID] && old.GetLabels()[setID] != "" {
+				// Once the owning group is gone, reclamation is a separate
+				// operator-authorized storage action, never a rollout side effect.
+				list, err := c.list(sets, "")
+				if err != nil {
+					return err
+				}
+				for j := range list {
+					if string(list[j].GetUID()) == old.GetLabels()[setID] {
+						return fmt.Errorf("retained storage belongs to an existing WorkerSet")
+					}
+				}
+				return nil
+			}
+			if ref != nil && ref.Kind == "WorkerSet" {
+				parent, err := c.get(sets, ref.Name)
+				if err != nil {
+					return err
+				}
+				if parent == nil || parent.GetUID() != ref.UID || parent.GetDeletionTimestamp() != nil {
+					return nil
+				}
+			}
 			if ref != nil && ref.Kind == "Worker" {
 				w, err := c.get(workers, ref.Name)
 				if err != nil {
@@ -275,4 +319,60 @@ func (c scope) checkBinding(op av.Operation, old, raw *obj) error {
 		return nil
 	}
 	return fmt.Errorf("retained binding is managed by Pilot")
+}
+
+func (c scope) emptySet(raw *obj) error {
+	set, err := decode[v1.WorkerSet](raw)
+	if err != nil || set == nil || set.UID == "" {
+		return fmt.Errorf("missing WorkerSet identity")
+	}
+	s := set.Status
+	if set.Spec.Count() != 0 || s.Replicas != 0 || s.ActiveWorker != "" || (s.ObservedGeneration != set.Generation && slices.Contains(set.Finalizers, final)) {
+		return fmt.Errorf("scale to zero and complete manual retirement first (actual %d, active %q)", s.Replicas, s.ActiveWorker)
+	}
+	for _, r := range []resource{workers, pods, services} {
+		children, err := c.list(r, setID+"="+string(set.UID))
+		if err != nil {
+			return err
+		}
+		if len(children) > 0 {
+			return fmt.Errorf("waiting for owned %s to be removed", r.Resource)
+		}
+	}
+	return nil
+}
+
+func (c scope) checkScale(old, raw *obj) error {
+	a, err := decode[v1.WorkerSet](old)
+	if err != nil {
+		return err
+	}
+	b, err := decode[v1.WorkerSet](raw)
+	if err != nil {
+		return err
+	}
+	if a.Spec.Count() == b.Spec.Count() {
+		return nil
+	}
+	x, y := a.Spec, b.Spec
+	x.Replicas, y.Replicas = nil, nil
+	if !reflect.DeepEqual(x, y) {
+		return fmt.Errorf("scale separately from configuration changes")
+	}
+	if a.Status.ActiveWorker != "" {
+		child, err := c.get(workers, a.Status.ActiveWorker)
+		if err != nil {
+			return err
+		}
+		if child != nil {
+			w, err := decode[v1.Worker](child)
+			if err != nil {
+				return err
+			}
+			if op := w.Status.Update; op != nil && (!op.Shrink || op.Confirmed || b.Spec.Count() != a.Status.Replicas) {
+				return fmt.Errorf("finish %s operation %s before scaling", w.Name, op.OperationID)
+			}
+		}
+	}
+	return nil
 }

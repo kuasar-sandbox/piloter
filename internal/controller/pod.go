@@ -29,8 +29,14 @@ var siteFiles = map[string]string{
 }
 
 func (i *instance) index() string { return strconv.Itoa(int(i.w.Spec.Ordinal)) }
-func (i *instance) slot() string  { return string(i.set.UID) + "-" + i.index() }
-func (i *instance) id() string    { return "pilot-" + string(i.w.UID) }
+func (i *instance) slot() string {
+	slot := string(i.set.UID) + "-" + i.index()
+	if generation := i.w.Status.ActiveDataGeneration; generation != "" && generation != legacyGeneration {
+		slot += "-" + generation
+	}
+	return slot
+}
+func (i *instance) id() string { return "pilot-" + string(i.w.UID) }
 func (i *instance) labels() map[string]string {
 	return map[string]string{setID: string(i.set.UID), prefix + "ordinal": i.index()}
 }
@@ -60,6 +66,12 @@ func secret(name string, data map[string][]byte) *obj {
 func (i *instance) storage() (*obj, []byte, error) {
 	slot := i.slot()
 	s := &i.w.Status
+	if s.DataClaimName != "" && s.DataClaimName != "data-"+slot {
+		return nil, nil, fmt.Errorf("data claim does not match active generation")
+	}
+	if err := i.verifyHistory(); err != nil {
+		return nil, nil, err
+	}
 	claim, err := i.get(pvc, "data-"+slot)
 	if err != nil {
 		return nil, nil, err
@@ -81,20 +93,20 @@ func (i *instance) storage() (*obj, []byte, error) {
 		if key != nil || mark != nil || s.DataClaimUID != "" || s.DataVolumeUID != "" || s.AuthorizedPodUID != "" {
 			return nil, nil, fmt.Errorf("original claim missing for %s", i.w.Name)
 		}
-		t := i.set.Spec.VolumeClaimTemplate.DeepCopy()
-		if t == nil {
-			return nil, nil, fmt.Errorf("spec.volumeClaimTemplate required: no default installed")
-		}
-		t.TypeMeta = m.TypeMeta{Kind: "PersistentVolumeClaim", APIVersion: "v1"}
-		t.Name = "data-" + slot
-		if t.Labels == nil {
-			t.Labels = map[string]string{}
-		}
-		maps.Copy(t.Labels, i.labels())
-		claim, err = i.create(pvc, encode(t))
+		t, err := i.claimObject(slot)
 		if err != nil {
 			return nil, nil, err
 		}
+		claim, err = i.create(pvc, t)
+		if err != nil {
+			return nil, nil, err
+		}
+		if name, _, _ := unstructured.NestedString(claim.Object, "spec", "volumeName"); name != "" {
+			return nil, nil, fmt.Errorf("newly admitted claim was pre-bound")
+		}
+	}
+	if err := validateDataSource(claim); err != nil {
+		return nil, nil, err
 	}
 	if s.DataClaimUID != "" && s.DataClaimUID != claim.GetUID() {
 		return nil, nil, fmt.Errorf("claim UID changed")
@@ -117,7 +129,7 @@ func (i *instance) storage() (*obj, []byte, error) {
 	s.DataClaimName = claim.GetName()
 	s.DataClaimUID = claim.GetUID()
 	k, err := decode[v.Secret](key)
-	if err != nil || len(k.Data["key"]) != 64 {
+	if err != nil || k.Immutable == nil || !*k.Immutable || len(k.Data["key"]) != 64 {
 		return nil, nil, fmt.Errorf("invalid persisted encryption key")
 	}
 	if mark != nil {
@@ -125,7 +137,7 @@ func (i *instance) storage() (*obj, []byte, error) {
 			return nil, nil, fmt.Errorf("original binding record UID changed")
 		}
 		data, _, _ := unstructured.NestedStringMap(mark.Object, "data")
-		if data["claim"] != string(s.DataClaimUID) || data["key"] != string(s.DataKeyUID) ||
+		if !i.matchesGeneration(data) || data["claim"] != string(s.DataClaimUID) || data["key"] != string(s.DataKeyUID) ||
 			data["volume"] == "" || s.DataVolumeUID != "" && data["volume"] != string(s.DataVolumeUID) {
 			return nil, nil, fmt.Errorf("retained claim or Secret identity mismatch")
 		}
@@ -177,7 +189,13 @@ func (i *instance) recordVolume(claim *obj, node *obj) error {
 		return err
 	}
 	s := &i.w.Status
+	if err := i.validatePodData(); err != nil {
+		return err
+	}
 	data := map[string]string{"claim": string(c.UID), "key": string(s.DataKeyUID), "volume": string(vol.UID)}
+	if s.ActiveDataGeneration != "" && s.ActiveDataGeneration != legacyGeneration {
+		data["generation"], data["imageDigest"] = s.ActiveDataGeneration, s.DataImageDigest
+	}
 	switch {
 	case vol.Spec.CSI != nil:
 		data["driver"] = vol.Spec.CSI.Driver
@@ -190,6 +208,9 @@ func (i *instance) recordVolume(claim *obj, node *obj) error {
 		data["path"] = vol.Spec.HostPath.Path
 	default:
 		data["source"] = digest(vol.Spec.PersistentVolumeSource)
+	}
+	if err := i.validatePhysicalVolume(data); err != nil {
+		return err
 	}
 	mark, err := i.get(cms, "bound-"+i.slot())
 	if err != nil {
@@ -255,40 +276,59 @@ func (i *instance) cleanupRuntimeSecrets(keep string) error {
 	return nil
 }
 
-func (i *instance) runtimeSecret(plan *render.Plan, key []byte) (string, error) {
+func (i *instance) runtimeSecretData(plan *render.Plan, key []byte) (map[string][]byte, error) {
 	data := maps.Clone(i.site)
 	var conf map[string]any
 	if err := yaml.Unmarshal(plan.Conductor, &conf); err != nil {
-		return "", err
+		return nil, err
 	}
 	conf["encryption_key"] = string(key)
 	b, err := yaml.Marshal(conf)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	data["instance.yaml"] = b
+	return data, nil
+}
+
+func (i *instance) runtimeSecretObject(plan *render.Plan, key []byte) (*obj, error) {
+	data, err := i.runtimeSecretData(plan, key)
+	if err != nil {
+		return nil, err
+	}
 	creds, err := management.Credentials()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	maps.Copy(data, creds)
-	// Credentials are unique to each Pod attempt and never enter ControllerRevision.
-	name := i.runtimeSecretName()
-	stored, err := i.owned(secrets, secret(name, data), i.x)
+	return secret(i.runtimeSecretName(), data), nil
+}
+
+func (i *instance) runtimeSecret(plan *render.Plan, key []byte) (string, error) {
+	desired, err := i.runtimeSecretObject(plan, key)
 	if err != nil {
 		return "", err
 	}
-	// Never start from credentials for a different data key or site.
+	stored, err := i.owned(secrets, desired, i.x)
+	if err != nil {
+		return "", err
+	}
+	// Credentials are unique to each Pod attempt. Never start from a
+	// previous attempt using a different database key or site files.
 	actual, err := decode[v.Secret](stored)
 	if err != nil {
 		return "", err
 	}
-	for k, want := range data {
-		if _, generated := creds[k]; !generated && !bytes.Equal(want, actual.Data[k]) {
-			return "", fmt.Errorf("runtime Secret %s has stale site data", name)
+	want, err := decode[v.Secret](desired)
+	if err != nil {
+		return "", err
+	}
+	for k, value := range want.Data {
+		if k != "token" && k != "tls.crt" && k != "tls.key" && !bytes.Equal(value, actual.Data[k]) {
+			return "", fmt.Errorf("runtime Secret %s has stale site data", desired.GetName())
 		}
 	}
-	return name, nil
+	return desired.GetName(), nil
 }
 func (i *instance) pod(plan *render.Plan, key []byte) (*obj, error) {
 	if err := i.access(); err != nil {
@@ -314,11 +354,14 @@ func (i *instance) podObject(plan *render.Plan, name string) (*obj, error) {
 		p.Labels = map[string]string{}
 	}
 	p.Labels[revLabel] = i.version
+	p.Labels[prefix+"pod-hash"] = i.podHash
 	p.Finalizers = []string{final}
 	if p.Annotations == nil {
 		p.Annotations = map[string]string{}
 	}
 	p.Annotations[prefix+"runtime-secret"] = name
+	p.Annotations[management.Generation] = i.w.Status.ActiveDataGeneration
+	p.Annotations[management.Writers] = i.writers()
 	if len(plan.Egress.VNIs) != 0 {
 		p.Annotations[prefix+"initial-areas"] = management.Revision(plan.Areas)
 	}

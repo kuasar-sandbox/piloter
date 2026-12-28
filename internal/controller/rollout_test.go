@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -108,58 +109,65 @@ func TestRolloutOrder(t *testing.T) {
 		condition(&w.Status.Conditions, 0, "Available", ok, "Serving", "")
 		return w
 	}
-	selectWorker := func(want int32, version string, items ...*v1.Worker) {
-		t.Helper()
-		r := newRollout()
-		for _, w := range items {
-			r.consider(w, version, 2)
-		}
-		if got := r.ordinal(); got != want {
-			t.Fatalf("target %s: selected %d instead of %d", version, got, want)
-		}
-	}
 	lo, hi := worker(0, "A", "A", true), worker(1, "A", "A", true)
-	selectWorker(1, "B", lo, hi)
-	shrinking := newRollout()
-	shrinking.consider(lo, "B", 1)
-	shrinking.consider(hi, "B", 1)
-	if shrinking.ordinal() != -1 {
-		t.Fatal("rollout raced with retirement")
+	all := map[int32]*v1.Worker{0: lo, 1: hi}
+	ords := []int32{1, 0}
+	g := &group{version: "B"}
+	check := func(n, want int32) {
+		t.Helper()
+		if got := g.selectOrdinal(ords, all, n); got != want {
+			t.Fatalf("selected %d, want %d", got, want)
+		}
 	}
-	single := newRollout()
-	single.consider(lo, "B", 1)
-	if single.ordinal() != 0 {
-		t.Fatal("rollout did not resume after retirement")
-	}
-	hi = worker(1, "B", "B", false) // authenticated but missing a backend
-	selectWorker(1, "B", lo, hi)
-	hi = worker(1, "B", "B", true)
-	selectWorker(0, "B", lo, hi)
-	lo = worker(0, "A", "B", false)
-	selectWorker(0, "C", lo, hi)
-	selectWorker(0, "A", hi, lo)
-	lo = worker(0, "A", "A", false) // rollback restoring the original Pod
-	selectWorker(0, "A", lo, hi)
-	lo = worker(0, "A", "A", true)
-	selectWorker(1, "A", lo, hi)
-	lo.Annotations = map[string]string{renewPodUID: "old"}
-	selectWorker(0, "C", lo, hi)
-	lo.Annotations = map[string]string{maintenance: "true"}
-	selectWorker(-1, "C", lo, hi)
-	lo, hi = worker(0, "A", "B", true), worker(1, "B", "B", false)
-	lo.Generation++ // target assigned, no drain issued yet
-	selectWorker(-1, "B", lo, hi)
-	condition(&lo.Status.Conditions, lo.Generation, "Ready", false, "Draining", "")
-	selectWorker(0, "B", lo, hi) // once disrupted, complete recovery
-	lo, hi = worker(0, "A", "A", true), worker(1, "A", "A", true)
-	for _, w := range []*v1.Worker{lo, hi} {
+	check(2, 1)
+	check(1, 1)
+	check(0, 1)
+	hi.Spec.RevisionName, hi.Status.CurrentRevision = "B", "B"
+	check(2, 0)
+	// Selection reserves the slot. Actual peer health is checked immediately
+	// before drain, including when a Pod has lost its Proxy after assignment.
+	lo.Status.Update = &v1.WorkerUpdate{OperationID: "op", SourceRevision: "A", TargetRevision: "B", Phase: "Draining"}
+	g.version = "C"
+	check(2, 0)
+	g.version = "A"
+	check(2, 0)
+	hi.Annotations = map[string]string{maintenance: "true"}
+	check(2, 0)
+	lo.Status.Update = nil
+	check(2, 1)
+	hi.Annotations = nil
+	hi.Spec.RevisionName, hi.Status.CurrentRevision = "A", "A"
+	check(2, -1)
+	for _, w := range all {
 		condition(&w.Status.Conditions, 0, "CredentialsExpiring", true, "RenewalDue", "")
 	}
-	selectWorker(1, "A", lo, hi)
-	lo.Annotations = map[string]string{renewPodUID: "old"}
-	selectWorker(0, "A", lo, hi)
-	hi = worker(1, "A", "A", false)
-	selectWorker(-1, "A", lo, hi)
+	check(2, 1)
+	lo.Status.Update = &v1.WorkerUpdate{OperationID: "renewal", Renewal: true}
+	check(2, 0)
+	g.configErr = fmt.Errorf("unavailable input")
+	check(2, 0)
+	lo.Status.Update = nil
+	check(1, -1)
+	check(0, 1)
+}
+
+func TestActionIsScopedToOperationAndPhase(t *testing.T) {
+	op := &v1.WorkerUpdate{OperationID: "current"}
+	for phase, cmd := range map[string]string{"WaitingForDrain": "drain", "WaitingForRetirement": "drain", "Drained": "seal", "Sealed": "retire", "WaitingForBootstrap": "bootstrap"} {
+		op.Phase = phase
+		if !validAction(op, cmd+":current") || validAction(op, cmd+":old") {
+			t.Fatal(phase)
+		}
+		for _, other := range []string{"drain", "seal", "retire", "bootstrap"} {
+			if other != cmd && validAction(op, other+":current") {
+				t.Fatal(phase, other)
+			}
+		}
+	}
+	op.Phase = "Stopping"
+	if validAction(op, "retire:current") {
+		t.Fatal("replayed a consumed approval")
+	}
 }
 
 func TestRenewalBoundToExactPod(t *testing.T) {
@@ -170,6 +178,8 @@ func TestRenewalBoundToExactPod(t *testing.T) {
 	i.defaults.Reserve = v.ResourceList{v.ResourceCPU: quantity.MustParse("1"), v.ResourceMemory: quantity.MustParse("4Gi")}
 	i.w.Status.CurrentRevision = i.version
 	i.w.Status.DataClaimName = "data-set-0"
+	i.w.Status.ActiveDataGeneration = legacyGeneration
+	i.w.Status.PermitIssued = true
 	for _, typ := range []string{"Ready", "Available", "CredentialsExpiring"} {
 		condition(&i.w.Status.Conditions, i.w.Generation, typ, true, "Serving", "")
 	}

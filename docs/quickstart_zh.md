@@ -42,6 +42,17 @@ python3 hack/quickstart.py --seed-dir "$HOME/pilot-seed" --existing lab-0 lab-1
 
 失败时用 `kubectl -n research describe workerset lab` 和 `kubectl -n research describe worker lab-0` 检查就绪条件、存储和事件。检查模板内是否有指定用户、shell 和 sleep。修复后用 `--existing` 只重试失败的 Worker。命令完成后转发会停止，已创建的 Worker、本地 Bundle 与注册凭据会保留。结束测试时按[运维指南](operations_zh.md)先退役再清理。
 
+## 验收换代后的新节点
+
+`WaitingForBootstrap` 表示新代已经获得许可，Service 尚未发布后端。按[退役流程](operations_zh.md#完整排空与退役)核对目标 Worker 和代次后，使用当前操作 ID 对单台新节点执行直连测试。
+
+```sh
+op=$(kubectl -n research get worker lab-0 -o jsonpath='{.status.update.operationID}')
+python3 hack/quickstart.py --seed-dir "$HOME/pilot-seed" --existing lab-0 --bootstrap-operation "$op"
+```
+
+脚本在导入前和直连 SDK 测试后核对操作、授权 Pod 和数据代次。凭据和模板使用独立来源，禁止复制旧数据库或缓存。确认结果和业务依赖后，执行 `pilot-ctl worker bootstrap lab-0 -n research --operation "$op"`，再检查真实 Service 和 Gateway 路径。
+
 ## 私有站点和共享 S3 制品
 
 生产环境可让原生 Store 服务使用 S3 兼容后端。通过受控身份或 SDK 凭据链把存储权限授予 Store。按 [Store 部署指南](https://github.com/kuasar-sandbox/accelerator/blob/main/docs/store_zh.md) 统一 bucket、前缀和 generation 列表，限制 Store 监听端口的访问。将 [manifest.yaml](../examples/private-site/manifest.yaml) 中的 `store.artifacts.svc:17070` 替换为可达的原生 Store 服务地址。S3 凭据留在 Store 侧。

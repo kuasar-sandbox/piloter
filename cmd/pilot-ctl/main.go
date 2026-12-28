@@ -35,7 +35,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: pilot-ctl operator | version")
+		return fmt.Errorf("usage: pilot-ctl operator | worker | version")
 	}
 	switch args[0] {
 	case "version", "--version":
@@ -63,6 +63,8 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return dst.Close()
+	case "worker":
+		return workerAction(ctx, args[1:])
 	case "operator":
 	default:
 		return fmt.Errorf("unknown command %q", args[0])

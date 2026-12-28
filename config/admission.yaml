@@ -26,6 +26,10 @@ webhooks:
     apiVersions: [v1]
     operations: [CREATE]
     resources: [pods/eviction]
+  - apiGroups: [apps]
+    apiVersions: [v1]
+    operations: [CREATE, UPDATE, DELETE]
+    resources: [controllerrevisions]
   - apiGroups: [gateway.networking.k8s.io]
     apiVersions: [v1]
     operations: [CREATE, UPDATE, DELETE]
@@ -33,7 +37,7 @@ webhooks:
   - apiGroups: [""]
     apiVersions: [v1]
     operations: [CREATE, UPDATE, DELETE]
-    resources: [configmaps]
+    resources: [configmaps, secrets, persistentvolumeclaims]
   matchConditions:
   - name: pilot-lifecycle
     expression: >-

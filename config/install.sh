@@ -14,11 +14,16 @@ if existing=$(kubectl -n pilot-system get deployment pilot-operator --ignore-not
  fi
  oldworker=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--worker-image=//p')
  oldpins=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--compatible-worker-images=//p')
- oldhelper=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--helper-image=//p')
 else
  exit 1
 fi
-helper=${HELPER_IMAGE:-${oldhelper:-$PILOT_IMAGE}}
+# A legacy helper checks only the set and ordinal. New generations require
+# the directory guard supplied by this operator build.
+helper=${HELPER_IMAGE:-$PILOT_IMAGE}
+if [ "${helper##*@}" != "${PILOT_IMAGE##*@}" ]; then
+ echo "HELPER_IMAGE must mirror the current PILOT_IMAGE digest" >&2
+ exit 1
+fi
 # Registry mirrors can rename the repository but must preserve the manifests.
 if [ -s images.env ]; then
  expected_worker=$(sed -n 's/^WORKER_IMAGE=.*@//p' images.env)

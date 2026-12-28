@@ -92,3 +92,37 @@ func TestShutdown(t *testing.T) {
 		t.Fatal("management server blocked shutdown")
 	}
 }
+
+func TestGenerationDirectory(t *testing.T) {
+	t.Setenv("PILOT_SET_UID", "set")
+	t.Setenv("PILOT_ORDINAL", "3")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "lost+found"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyDirectory(dir, ""); err != nil {
+		t.Fatal("empty volume rejected", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "db"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyDirectory(dir, ""); err == nil {
+		t.Fatal("accepted unknown nonempty volume")
+	}
+	path := filepath.Join(dir, ".pilot-identity")
+	if err := os.WriteFile(path, []byte(`{"PILOT_SET_UID":"set","PILOT_ORDINAL":"3","PILOT_POD_UID":"prior"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, writers := range []string{"", "prior-other", "other,wrong"} {
+		if err := verifyDirectory(dir, writers); err == nil {
+			t.Fatal("accepted old data for a new generation", writers)
+		}
+	}
+	if err := verifyDirectory(dir, "prior,failed-attempt"); err != nil {
+		t.Fatal("same generation retry rejected", err)
+	}
+	t.Setenv("PILOT_ORDINAL", "4")
+	if err := verifyDirectory(dir, "prior"); err == nil {
+		t.Fatal("accepted other ordinal")
+	}
+}

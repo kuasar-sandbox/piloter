@@ -122,6 +122,19 @@ fi
                 self.assertEqual(env["E2B_API_KEY"], self.api_key)
                 self.assertEqual(env["TEMPLATE_ID"], self.template)
 
+    def test_replacement_requires_committed_operation(self):
+        state = {"authorizedPodUID": "pod", "podRef": {"uid": "pod"}, "permitIssued": True,
+                 "dataWriterUIDs": ["pod"], "activeDataGeneration": "next",
+                 "update": {"operationID": "one", "phase": "WaitingForBootstrap",
+                            "committed": True, "sourceDataGeneration": "prior"}}
+        self.assertEqual(qs.bootstrap_identity(state, "one"), ("pod", "next"))
+        with self.assertRaises(RuntimeError):
+            qs.bootstrap_identity(state, "stale")
+        for change in ({"stoppedPodUID": "pod"}, {"permitIssued": False},
+                       {"activeDataGeneration": "prior"}, {"dataWriterUIDs": ["unknown"]}):
+            with self.assertRaises(RuntimeError):
+                qs.bootstrap_identity(dict(state, **change), "one")
+
     def test_fresh_install(self):
         kube = ["kubectl", "-n", "scratch"]
         sample = {"metadata": {"name": "lab"}, "spec": {"replicas": 1}}

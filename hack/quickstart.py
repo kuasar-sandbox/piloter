@@ -164,11 +164,27 @@ def forward(kube, name):
                 proc.wait()
 
 
+def bootstrap_identity(status, operation):
+    update = status.get("update", {})
+    uid = status.get("authorizedPodUID")
+    generation = status.get("activeDataGeneration")
+    if (update.get("operationID") != operation or update.get("phase") != "WaitingForBootstrap"
+            or not update.get("committed") or not status.get("permitIssued") or not generation
+            or generation == update.get("sourceDataGeneration") or status.get("previousData")
+            or not uid or status.get("podRef", {}).get("uid") != uid
+            or uid not in status.get("dataWriterUIDs", []) or status.get("stoppedPodUID")):
+        raise RuntimeError("no live, authorized replacement for this bootstrap operation")
+    return uid, generation
+
+
 def run(args):
     if not importlib.util.find_spec("e2b") or not shutil.which("kubectl"):
         raise ValueError("install kubectl and the e2b Python SDK first")
     template, bundle, location, ref, creds, key = read_seed(args.seed_dir)
     kube = ["kubectl", "-n", args.namespace]
+    operation = getattr(args, "bootstrap_operation", None)
+    if operation is not None and (not operation or not args.existing or len(args.existing) != 1):
+        raise ValueError("--bootstrap-operation requires one --existing Worker and an operation ID")
     names = args.existing or provision(kube, args.namespace)
     for worker in names:
         if not re.fullmatch(r"[a-z][a-z0-9-]*-\d+", worker):
@@ -177,11 +193,14 @@ def run(args):
         resource = "worker/" + worker
         if not args.existing:
             subprocess.run([*kube, "wait", "--for=create", resource, "--timeout=180s"], check=True)
-        subprocess.run([*kube, "wait", "--for=condition=Available", resource, "--timeout=5m"], check=True)
+        if not operation:
+            subprocess.run([*kube, "wait", "--for=condition=Available", resource, "--timeout=5m"], check=True)
         status = json.loads(subprocess.check_output([*kube, "get", resource, "-o", "json"]))["status"]
         uid = status.get("authorizedPodUID")
         if not uid or status.get("podRef", {}).get("uid") != uid:
             raise RuntimeError(f"{worker} has no authorized Pod")
+        if operation:
+            identity = bootstrap_identity(status, operation)
         import_bundle(kube, worker, uid, bundle, location, ref, creds)
         with forward(kube, worker) as ports:
             env = dict(os.environ, E2B_API_KEY=key, TEMPLATE_ID=template, SANDBOX_USER=args.user,
@@ -190,12 +209,18 @@ def run(args):
                        NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost",
                        PYTHONOPTIMIZE="0")
             subprocess.run([sys.executable, ROOT / "test/sandbox.py"], env=env, check=True)
+        if operation:
+            latest = json.loads(subprocess.check_output([*kube, "get", resource, "-o", "json"]))["status"]
+            if identity != bootstrap_identity(latest, operation):
+                raise RuntimeError("Worker changed during bootstrap, repeat checks")
+            print(f"Verified {worker} Pod {uid}, generation {identity[1]}. Review and confirm with pilot-ctl worker bootstrap.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed-dir", type=Path, required=True, help="private Bundle and credentials directory")
     parser.add_argument("--existing", nargs="+", metavar="WORKER", help="use named Workers and skip installation")
+    parser.add_argument("--bootstrap-operation", help="test a replacement waiting for bootstrap without publishing it")
     parser.add_argument("--namespace", default=os.getenv("PILOT_NAMESPACE", "research"))
     parser.add_argument("--user", default="user", help="guest user")
     try:

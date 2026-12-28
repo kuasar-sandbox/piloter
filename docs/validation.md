@@ -2,9 +2,13 @@
 
 ## Current branch
 
-Use `make test` for unit tests and `hack/envtest.sh` for four isolated API server suites. These cover the lifecycle, concurrent update and rollback requests, native dry-run rejection, admission outage and Lease takeover. Set `PILOT_SCALE_WORKERS=100` for a 100-Pending-Worker test. The test measures Kubernetes object handling. It does not measure simultaneous guest capacity. The main repository pairs the unchanged native Worker archive with one Pilot source revision. Each new pair requires its own acceptance run.
+Use `make test` for unit tests and `hack/envtest.sh` for five isolated API server suites. These cover the lifecycle, concurrent update and rollback requests, native dry-run rejection, admission outage and Lease takeover. Set `PILOT_SCALE_WORKERS=100` for a 100-Pending-Worker test. The test measures Kubernetes object handling. It does not measure simultaneous guest capacity. The main repository pairs the unchanged native Worker archive with one Pilot source revision. Each new pair requires its own acceptance run.
+
+The `retirement` suite exercises manual actions, rollback across the first-permit boundary and retained data. Run it independently with `PILOT_SUITE=retirement test/setup.sh ./bin/pilot-ctl`. Real filesystem locks, live storage release, CSI reclaim, native workloads and externally routed traffic require separate cluster validation.
 
 ## Historical RC.1 results
+
+**The following observations apply to RC.1 only.** The current lifecycle retires removed ordinals and creates fresh storage on re-expansion. Use maintenance to resume on the original generation.
 
 Target Linux amd64, K3s 1.34.3, containerd 2.1.5, cgroup v2, KVM, bridge CNI and independent local filesystem volumes with WaitForFirstConsumer. The optional Gateway uses Gateway API v1.7.0 and Traefik v3.8.3. Image digests are recorded in [the RC.1 image list](https://github.com/kuasar-sandbox/piloter/blob/v0.1.0-rc.1/config/images.env).
 

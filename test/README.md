@@ -4,7 +4,7 @@
 
 ## 运行
 
-在仓库根目录执行。四组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
+在仓库根目录执行。五组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha|retirement` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
 
 ```sh
 mkdir -p bin
@@ -26,6 +26,7 @@ test/setup.sh ./bin/pilot-ctl
 
 - 使用仓库中的 CRD、RBAC 和准入规则。Operator 按 ServiceAccount 身份接受 Kubernetes 授权检查。Webhook 的 Service 地址替换为本进程的 HTTPS 地址，其余规则保留。
 - 检查不同命名空间和同名对象的隔离、旧 UID 请求被拒绝、扩缩与维护、控制器重启、卷与密钥保留，以及新建同名 WorkerSet 的数据隔离。
+- `retirement` 覆盖非空组删除拒绝、逐台退役、缩容撤销与过期操作拦截。分别检查首次许可前恢复原代、许可后即使未就绪也须再次退役，以及 A → B → A 的三套独立卷、密钥与绑定身份。
 - 通过真实 API 写入模拟调度绑定、卷状态、容器状态、EndpointSlice 和 Gateway 状态。管理端点以该 Pod 对应的证书和令牌响应，覆盖错误身份、节点不可达、出站配置更新、排空和终态检查。
 - 本测试没有运行 kubelet、调度器、CSI、垃圾回收控制器、Gateway 实现或真实沙箱。数据面、网络转发和 SDK 访问需在支持 Worker 的节点独立验证。真实入口部署示例见 [Gateway 安装](../examples/gateway-install/README.md)。
 

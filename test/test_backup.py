@@ -78,7 +78,7 @@ class BackupTest(unittest.TestCase):
                                              "PILOT_POD_UID": "pod-uid"}))
         self.objects = objects()
         reader = patch.object(backup, "get", side_effect=lambda ns, resource, name="":
-                              self.objects["pilot-site" if name == "pilot-site" else resource])
+                              self.objects[name if name in self.objects else resource])
         reader.start()
         self.addCleanup(reader.stop)
         log = patch("sys.stdout", new_callable=io.StringIO)
@@ -146,6 +146,43 @@ class BackupTest(unittest.TestCase):
         with self.assertRaises(backup.Refused):
             self.invoke("create")
         self.assertFalse(self.point.exists())
+
+    def test_frozen_generation(self):
+        worker = self.objects["workers." + backup.GROUP]
+        generation = "a" * 24
+        digest = "sha256:" + "b" * 64
+        slot = "set-uid-0-" + generation
+        worker["status"].update(activeDataGeneration=generation, dataImageDigest=digest,
+                                permitIssued=True, dataWriterUIDs=["pod-uid"],
+                                dataClaimName="data-" + slot)
+        self.objects["workersets." + backup.GROUP]["spec"]["replicas"] = 0
+        for kind, prefix in (("pvc", "data-"), ("secret", "key-"), ("configmap", "bound-")):
+            self.objects[kind]["metadata"]["name"] = prefix + slot
+        self.objects["pv"]["spec"]["claimRef"]["name"] = "data-" + slot
+        binding = self.objects["configmap"]["data"]
+        binding.update(generation=generation, imageDigest=digest)
+        name = "bound-" + slot + "-history"
+        self.objects[name] = {"metadata": metadata(name, "grant-id"), "immutable": True,
+                              "data": dict(binding, worker="worker-uid", binding="record-uid", pod="pod-uid")}
+        site = "pilot-set-uid-rev-site"
+        self.objects["controllerrevisions.apps"]["data"].update(image="worker@" + digest, siteSecret=site)
+        self.objects[site] = {"metadata": dict(metadata(site, "snapshot"), ownerReferences=[
+            {"controller": True, "uid": "set-uid"}]), "immutable": True,
+            "data": {"manifest.yaml": encoded("sensitive: site-value")}}
+        del self.objects["pilot-site"]
+        self.invoke("create")
+        self.invoke("verify")
+        receipt = json.loads((self.point / "receipt.json").read_bytes())
+        self.assertEqual(receipt["evidence"]["dataGeneration"], generation)
+        self.assertEqual(receipt["evidence"]["permitReceipt"]["uid"], "grant-id")
+        for field, value in (("imageDigest", "other"), ("generation", "other")):
+            with patch.dict(binding, {field: value}), self.assertRaises(backup.Refused):
+                self.invoke("verify")
+        with patch.dict(worker["status"], {"previousData": {"claimUID": "old"}}), self.assertRaises(backup.Refused):
+            self.invoke("verify")
+        self.objects[name]["data"]["binding"] = "wrong"
+        with self.assertRaisesRegex(backup.Refused, "permit"):
+            self.invoke("verify")
 
     def test_lock_and_volume_identity(self):
         fd = os.open(self.data, os.O_RDONLY | os.O_DIRECTORY)

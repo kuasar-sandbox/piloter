@@ -42,6 +42,17 @@ For each `Available` Worker the script checks the Pod UID and sends the Bundle a
 
 If a step fails, inspect conditions, storage and events with `kubectl -n research describe workerset lab` and `kubectl -n research describe worker lab-0`. Check the guest user, shell and sleep command. After correcting the problem, retry only the affected Worker with `--existing`. Port forwards stop on exit. The Workers, local Bundles and registered keys persist. Follow the [operations guide](../README.md#operations) for orderly retirement and cleanup.
 
+## Initialize a replacement before publication
+
+In `WaitingForBootstrap`, the new data generation already owns the Worker but its Services have no published backend. Use the exact operation ID from the [retirement procedure](../README.md#retirement-and-bootstrap). For example, after checking the target Worker and generation, run the following against a single replacement.
+
+```sh
+op=$(kubectl -n research get worker lab-0 -o jsonpath='{.status.update.operationID}')
+python3 hack/quickstart.py --seed-dir "$HOME/pilot-seed" --existing lab-0 --bootstrap-operation "$op"
+```
+
+The script verifies the operation, generation and authorized Pod before import and after the direct SDK test. Use independent seed material. Never copy the old database or cached directories. After confirming the result and all required business dependencies, run `pilot-ctl worker bootstrap lab-0 -n research --operation "$op"` and check the real Service and Gateway paths.
+
 ## Private site with shared S3 artifacts
 
 For a private deployment, use a native Store service backed by S3-compatible storage. Give the Store service access via a controlled identity or the SDK credential chain. Follow the [Store guide](https://github.com/kuasar-sandbox/accelerator/blob/main/docs/store.md) for consistent bucket, prefix and generation settings. Restrict access to its listener. Replace `store.artifacts.svc:17070` in [manifest.yaml](../examples/private-site/manifest.yaml) with the reachable native Store service address. Keep S3 credentials on the Store side.
