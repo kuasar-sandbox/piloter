@@ -45,7 +45,7 @@ func (g *group) selectOrdinal(ords []int32, all map[int32]*v1.Worker, n int32) i
 	}
 	for _, k := range ords {
 		w := all[k]
-		if w.Spec.DesiredState == "Maintenance" && w.Annotations[maintenance] != "true" {
+		if k < n && w.Spec.DesiredState == "Maintenance" && w.Annotations[maintenance] != "true" {
 			return k
 		}
 	}
@@ -116,6 +116,11 @@ func (g *group) dispatch(x *obj, k, n, roll int32) error {
 		_, err = g.patch(workers, x, map[string]any{"annotations": map[string]any{renewPodUID: nil}})
 		return err
 	}
+	// Resuming a retained, stopped peer restores capacity. In particular a
+	// shrink may already own the slot and be waiting for this very peer.
+	if k < n && s.Update == nil && w.Spec.DesiredState == "Maintenance" && w.Annotations[maintenance] != "true" {
+		return g.assign(x, w, w.Spec.RevisionName, "Running")
+	}
 	if k != roll {
 		if s.Update != nil || w.Annotations[maintenance] == "true" && s.StoppedPodUID != "" && w.Spec.DesiredState == "Running" {
 			return nil
@@ -140,9 +145,6 @@ func (g *group) dispatch(x *obj, k, n, roll int32) error {
 	}
 	if s.CurrentRevision != "" && s.ActiveDataGeneration == "" {
 		return g.observeFrozen(x, w)
-	}
-	if w.Spec.DesiredState == "Maintenance" && k < n && w.Annotations[maintenance] != "true" {
-		return g.assign(x, w, w.Spec.RevisionName, "Running")
 	}
 	shrink, maint := k >= n, k < n && w.Annotations[maintenance] == "true"
 	if !s.PermitIssued && s.CurrentRevision == "" {
@@ -246,9 +248,20 @@ func (g *group) advance(x *obj, w *v1.Worker, n int32) error {
 	if pod != nil && pod.GetAnnotations()[issued] != "" && (!s.PermitIssued || s.PreviousData != nil || pod.GetUID() != u.SourcePodUID && !u.TargetGranted && pod.GetLabels()[revLabel] == u.TargetRevision) {
 		return g.observeFrozen(x, w)
 	}
-	rollback := !u.Shrink && !u.Maintenance && !u.Renewal && g.version != "" && g.version == u.SourceRevision && u.TargetRevision != g.version
+	// An abandoned B -> A reversal can leave an unverified B waiting for
+	// bootstrap with both ends of the operation set to B. The last verified
+	// revision A must still be reachable without first accepting B.
+	retryReverse := u.Committed && u.SourceRevision == u.TargetRevision && g.version == s.CurrentRevision
+	rollback := !u.Shrink && !u.Maintenance && !u.Renewal && g.version != "" && (g.version == u.SourceRevision || retryReverse) && u.TargetRevision != g.version
 	undo := u.Shrink && !u.Confirmed && n != u.TargetReplicas || u.Maintenance && w.Annotations[maintenance] != "true"
-	if (u.Phase != "Restoring" || u.TargetGranted) && (rollback || undo) {
+	if undo && u.Shrink && (w.Spec.DesiredState == "Maintenance" || w.Annotations[maintenance] == "true" && u.Phase == "Restoring") {
+		// Retirement does not change desiredState until confirmation. Drop
+		// only the retirement intent, preserving the original offline state
+		// and seal. A later explicit resume goes through normal dispatch.
+		s.Update = nil
+		return save()
+	}
+	if (u.Phase != "Restoring" || rollback && u.TargetGranted) && (rollback || undo) {
 		if u.Committed || u.TargetGranted && rollback {
 			if g.configErr != nil {
 				return g.observeFrozen(x, w)

@@ -87,6 +87,36 @@ func (p *instance) call(action string) (management.State, error) {
 	}
 	return management.Client(p.ctx, p.podState.Status.PodIP, p.p.GetUID(), key.Data, action)
 }
+
+// Check the live owner, not the replica count captured in a frozen template.
+// The final grant and cancellation still race on the same Pod resourceVersion.
+func (i *instance) checkStart() error {
+	parent, err := i.get(sets, i.set.Name)
+	if err != nil {
+		return err
+	}
+	if parent == nil || parent.GetUID() != i.set.UID || parent.GetDeletionTimestamp() != nil || parent.GetGeneration() != i.set.Generation {
+		return fmt.Errorf("WorkerSet changed before startup")
+	}
+	x, err := i.get(workers, i.w.Name)
+	if err != nil {
+		return err
+	}
+	if x == nil || x.GetUID() != i.w.UID || x.GetResourceVersion() != i.x.GetResourceVersion() || x.GetDeletionTimestamp() != nil || x.GetAnnotations()[maintenance] == "true" {
+		return fmt.Errorf("Worker changed or maintenance requested before startup")
+	}
+	return nil
+}
+
+func (i *instance) withdrawn() bool {
+	s := &i.w.Status
+	if s.PermitIssued || s.CurrentRevision != "" || s.PreviousData != nil {
+		return false
+	}
+	n, found, _ := unstructured.NestedInt64(i.parent.Object, "spec", "replicas")
+	return found && int64(i.w.Spec.Ordinal) >= n || i.w.Annotations[maintenance] == "true"
+}
+
 func (i *instance) reconcile() error {
 	var err error
 	w := i.w
@@ -136,6 +166,9 @@ func (i *instance) reconcile() error {
 				s.Update = nil
 			}
 			return i.wait("Maintenance", "stopped; remove maintenance annotation to start")
+		}
+		if i.withdrawn() {
+			return i.wait("Withdrawn", "first startup withdrawn")
 		}
 		if i.configErr != nil {
 			return i.wait("InvalidSpec", i.configErr.Error())
@@ -190,6 +223,9 @@ func (i *instance) reconcile() error {
 		}
 		if err = i.cleanupRuntimeSecrets(i.runtimeSecretName()); err != nil {
 			return err
+		}
+		if err = i.checkStart(); err != nil {
+			return i.wait("WaitingForStart", err.Error())
 		}
 		i.p, err = i.pod(plan, key)
 		if err != nil {
@@ -282,7 +318,7 @@ func (i *instance) reconcile() error {
 	// A conditional cancellation races the grant on the same Pod version.
 	// A revoked grant (including one approved for deletion) must still go
 	// through Node and container exit verification.
-	if cancellation != "" || permit == "" && granted == "" && approval == "" && (replace || terminating) {
+	if cancellation != "" || permit == "" && granted == "" && approval == "" && (replace || terminating || i.withdrawn()) {
 		return i.cancelUnstarted(authorized)
 	}
 	if granted != "" && permit == "" && approval == "" {
@@ -395,6 +431,9 @@ func (i *instance) reconcile() error {
 		}
 		if pod.Status.Phase == v.PodRunning && s.ContainerID == "" {
 			return i.wait("Starting", "waiting for container ID")
+		}
+		if err = i.checkStart(); err != nil {
+			return i.wait("WaitingForStart", err.Error())
 		}
 		if _, err = i.patch(pods, i.p, map[string]any{"annotations": map[string]any{management.Permit: string(uid), issued: string(uid)}}); err != nil {
 			return err

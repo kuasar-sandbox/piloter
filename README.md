@@ -117,3 +117,7 @@ Before upgrading the operator, freeze changes and complete any ongoing deletions
 With Go 1.25 or newer, run `make build` and `make test`. On Linux amd64, `hack/envtest.sh` fetches checksum-pinned Kubernetes test binaries and the HTTPRoute CRD. See [test coverage](test/README.md) and the [validation matrix](docs/validation.md). `make image` builds the operator and its in-Pod helper from one binary. The operator does not run a node daemon or relay sandbox traffic.
 
 Contributions are licensed under [Apache-2.0](LICENSE). Discuss changes to public APIs, storage ownership or lifecycle semantics in an issue before opening an implementation PR. Include focused tests and state what was exercised on real infrastructure.
+
+### Concurrent lifecycle requests
+
+Initial provisioning can create new ordinals in parallel. After a group has converged, scale-out verifies all existing members and both backends before adding each new ordinal. Shrink withdraws pending first starts outside the desired range. Undoing unconfirmed retirement preserves maintenance. Explicitly resuming a retained peer can restore its original capacity while a shrink waits. Reversing an unverified upgrade again invalidates its old bootstrap and retirement instructions. Use the current operation ID and never accept an unwanted generation just to roll back.

@@ -52,7 +52,7 @@ func (i *instance) beforeDrain() error {
 		if err != nil {
 			return err
 		}
-		if w.DeletionTimestamp != nil || w.UID != i.w.UID && w.Spec.DesiredState != "Running" ||
+		if w.DeletionTimestamp != nil ||
 			w.Spec.Ordinal < 0 || w.Spec.Ordinal >= n || w.Name != i.set.Name+"-"+strconv.Itoa(int(w.Spec.Ordinal)) {
 			return fmt.Errorf("waiting for %s maintenance or retirement", w.Name)
 		}
@@ -62,6 +62,35 @@ func (i *instance) beforeDrain() error {
 				return fmt.Errorf("%s changed during preflight", w.Name)
 			}
 			continue
+		}
+		// Lower ordinals that are also being removed must never have
+		// to start just to let the higher ordinal retire.
+		if op != nil && op.Shrink && w.Spec.Ordinal >= op.TargetReplicas && w.Status.Update == nil {
+			peer := instance{group: i.group, x: x, w: w}
+			if pod, err := i.get(pods, w.Name); err != nil {
+				return err
+			} else if pod == nil {
+				if !w.Status.PermitIssued && w.Status.CurrentRevision == "" && w.Status.PreviousData == nil {
+					if err := peer.checkUnissued(); err != nil {
+						return fmt.Errorf("waiting for %s cancellation: %w", w.Name, err)
+					}
+					continue
+				}
+				if w.Spec.DesiredState == "Maintenance" {
+					source, err := i.frozen(w.Spec.RevisionName)
+					if err != nil {
+						return err
+					}
+					peer.group = source
+					if err := peer.verifyReleased(); err != nil {
+						return fmt.Errorf("waiting for %s release: %w", w.Name, err)
+					}
+					continue
+				}
+			}
+		}
+		if w.Spec.DesiredState != "Running" {
+			return fmt.Errorf("waiting for %s maintenance or retirement", w.Name)
 		}
 		if w.Status.CurrentRevision == "" || w.Status.Update != nil || w.Status.CurrentRevision != w.Spec.RevisionName {
 			return fmt.Errorf("waiting for %s to converge", w.Name)

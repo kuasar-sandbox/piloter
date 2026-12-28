@@ -344,12 +344,23 @@ func (c scope) syncSet(parent *obj) error {
 			roll = -1
 		}
 	}
-	// Limit creation per pass, without coupling scheduling of adjacent ordinals.
+	// Bootstrap can provision in parallel. Once the group has been serving,
+	// validate every existing member before adding one more. Two controllers
+	// observing the same population can only create the same ordinal.
+	limit := 32
+	if status.CurrentRevision != "" || status.ReadyReplicas != 0 {
+		limit = 1
+	}
 	created := 0
 	var first error
-	for k := int32(0); status.ActiveWorker == "" && g.configErr == nil && k < n && created < 32; k++ {
+	for k := int32(0); status.ActiveWorker == "" && g.configErr == nil && k < n && created < limit; k++ {
 		if byID[k] != nil {
 			continue
+		}
+		if limit == 1 {
+			if first = g.beforeExpansion(ords, byID); first != nil {
+				break
+			}
 		}
 		w := newObject("Worker", set.Name+"-"+strconv.Itoa(int(k)), workers)
 		bind(w, g.parent)
@@ -408,6 +419,36 @@ func (c scope) syncSet(parent *obj) error {
 	}
 	condition(&status.Conditions, set.Generation, "Ready", ok, reason, msg)
 	return c.status(sets, g.parent, status)
+}
+
+func (g *group) beforeExpansion(ords []int32, items map[int32]*obj) error {
+	for _, k := range ords {
+		x := items[k]
+		w, err := decode[v1.Worker](x)
+		if err != nil {
+			return err
+		}
+		if w.Spec.DesiredState != "Running" || w.DeletionTimestamp != nil || w.Status.Update != nil ||
+			w.Annotations[maintenance] == "true" || w.Status.CurrentRevision == "" || w.Status.CurrentRevision != w.Spec.RevisionName {
+			return fmt.Errorf("waiting for %s before scaling out", w.Name)
+		}
+		f, err := g.frozen(w.Spec.RevisionName)
+		if err != nil {
+			return err
+		}
+		peer := instance{group: f, x: x, w: w}
+		if err := peer.servingPeer(); err != nil {
+			return fmt.Errorf("waiting for %s before scaling out: %w", w.Name, err)
+		}
+	}
+	parent, err := g.get(sets, g.set.Name)
+	if err != nil {
+		return err
+	}
+	if parent == nil || parent.GetUID() != g.set.UID || parent.GetGeneration() != g.set.Generation || parent.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("WorkerSet changed before scaling out")
+	}
+	return nil
 }
 
 // A failed dry-run must not suspend health and storage checks or apply the
