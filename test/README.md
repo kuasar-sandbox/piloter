@@ -4,7 +4,7 @@
 
 ## 运行
 
-在仓库根目录执行。五组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha|retirement` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
+在仓库根目录执行。各组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha|retirement|overlap` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
 
 ```sh
 mkdir -p bin
@@ -42,3 +42,5 @@ python3 test/websocket.py
 ```
 
 脚本从创建响应取得 `forwardAccessToken`，用 SDK 连接沙箱并在 Guest 的 8765 端口启动短帧回显服务。客户端以 `X-Access-Token` 请求 WebSocket 升级，依次检查服务器问候、文本帧、二进制帧和关闭握手。整个脚本使用正常 DNS 解析，不需要在本地绑定监听端口。
+
+`overlap` 在待调度成员缩零、维护停机后取消退役、解除维护与缩容互等、反复请求回退时检查操作号和实际数据身份。扩容测试刻意扣留第一台新增成员的 Proxy 后端，确认下一台尚未创建。
