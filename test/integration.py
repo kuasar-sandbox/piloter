@@ -157,6 +157,7 @@ def start_api():
     manifest = (ROOT / "config/operator.yaml").read_text().replace("MANAGED_NAMESPACE", "research")
     manifest = manifest.replace("PILOT_IMAGE", "example.invalid/piloter" + DIGEST)
     manifest = manifest.replace("HELPER_IMAGE", "example.invalid/piloter" + DIGEST)
+    manifest = manifest.replace("QUALIFIED_IMAGES", "")
     manifest = manifest.replace("WORKER_IMAGE", "example.invalid/node-infra" + DIGEST)
     Path("install.yaml").write_text(manifest)
     kube("create", "-f", "install.yaml")
@@ -466,9 +467,8 @@ def lifecycle():
     with management(pod) as (calls, drained):
         wait("TLS availability", lambda: reason("bound-0") == "Available")
         selectors(uid(pod))
-        slices = []
+        slices = provide_slices(pod)
         if GATEWAY_CRD:
-            slices = provide_slices(pod)
             gateway(slices)
         first = get(WORKERS + "/bound-0")["status"]["egress"]["appliedAreasRevision"]
         assert "/status" in calls and "/reload/" + first in calls
@@ -487,8 +487,6 @@ def lifecycle():
         wait("recover original Node", lambda: reason("bound-0") == "Available")
         selectors(uid(pod))
         print("TLS management, Area reload and Node loss/recovery passed with simulated status")
-        for path in slices:
-            request("DELETE", path)
         endpoints, attachment = protect_old_execution(pod)
         patch(SETS + "/bound", {"spec": {"resources": {"requests": {"cpu": "7"}}}})
         wait("hold drain", lambda: reason("bound-0") == "Draining")
@@ -497,6 +495,8 @@ def lifecycle():
         drained.set()
         wait("old endpoint gate", lambda: reason("bound-0") == "RemovingEndpoints")
         assert "deletionTimestamp" not in get(BOUND)["metadata"]
+        for path in slices:
+            request("DELETE", path)
         request("DELETE", endpoints)
         wait("sealed delete", lambda: get(BOUND)["metadata"].get("deletionTimestamp"))
         selectors("pending")

@@ -1,0 +1,9 @@
+# Mount this file through the site Secret. Replace the sample Service and
+# port with an internal Store listener. S3 credentials belong on Store.
+manifest: {key: "", verify_content: true}
+store: {endpoint: "store.artifacts.svc:17070", pool: 4, timeout: 30s}
+cache: {endpoint: ""}
+chunker:
+  mode: cdc
+  cdc: {min: 128KiB, avg: 512KiB, max: 1MiB}
+crypto: {chunk: aes, manifest: aes, local: "off"}

@@ -30,3 +30,20 @@ webhooks:
     apiVersions: [v1]
     operations: [CREATE, UPDATE, DELETE]
     resources: [httproutes]
+  - apiGroups: [""]
+    apiVersions: [v1]
+    operations: [CREATE, UPDATE, DELETE]
+    resources: [configmaps]
+  matchConditions:
+  - name: pilot-lifecycle
+    expression: >-
+      (has(request.resource.group) && request.resource.group == "pilot.kuasar-sandbox.io") ||
+      (has(request.subResource) && request.subResource == "eviction") ||
+      (request.resource.resource == "pods" && request.operation == "CREATE" &&
+       has(object.spec.volumes) && object.spec.volumes.exists(v, has(v.persistentVolumeClaim))) ||
+      [object, oldObject].exists(o, o != null && (
+        (request.resource.resource == "configmaps" && has(o.metadata.name) && o.metadata.name.startsWith("bound-")) ||
+        (has(o.metadata.labels) && ("pilot.kuasar-sandbox.io/worker-uid" in o.metadata.labels ||
+          "pilot.kuasar-sandbox.io/set-uid" in o.metadata.labels)) ||
+        (has(o.metadata.ownerReferences) &&
+          o.metadata.ownerReferences.exists(r, r.apiVersion == "pilot.kuasar-sandbox.io/v1alpha1"))))

@@ -43,10 +43,14 @@ type Plan struct {
 	Allocatable corev1.ResourceList
 }
 
-// Validate evaluates the largest current ordinal. Every generated name is
-// distinct by construction; a fixed hostname cannot be shared across replicas.
+// Validate both ends of the ordinal range. Generated strings only grow with
+// the digit count. Fixed hostnames and backend references are single-worker
+// only, so checking the first and longest names covers every intermediate one.
 func Validate(set *v1.WorkerSet, defaults Defaults) error {
-	_, err := Build(set, max(0, set.Spec.Count()-1), defaults)
+	_, err := Build(set, 0, defaults)
+	if err == nil && set.Spec.Count() > 1 {
+		_, err = Build(set, set.Spec.Count()-1, defaults)
+	}
 	return err
 }
 
@@ -72,6 +76,9 @@ func Build(set *v1.WorkerSet, ordinal int32, defaults Defaults) (*Plan, error) {
 		}
 		if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode != corev1.PersistentVolumeFilesystem {
 			return nil, fmt.Errorf("spec.volumeClaimTemplate: worker data requires a filesystem")
+		}
+		if err := validateClaim(pvc.Spec); err != nil {
+			return nil, fmt.Errorf("spec.volumeClaimTemplate.spec: %w", err)
 		}
 	}
 	pod, err := workerPod(set, name, defaults)
@@ -100,9 +107,14 @@ func checkMeta(m metav1.ObjectMeta, path string) error {
 	}
 	for _, fields := range []map[string]string{m.Labels, m.Annotations} {
 		for k := range fields {
-			if strings.HasPrefix(k, v1.Group+"/") {
-				return fmt.Errorf("%s.metadata: %q is reserved", path, k)
+			if len(validation.IsQualifiedName(k)) > 0 || strings.HasPrefix(k, v1.Group+"/") {
+				return fmt.Errorf("%s.metadata: %q is invalid or reserved", path, k)
 			}
+		}
+	}
+	for k, value := range m.Labels {
+		if len(validation.IsValidLabelValue(value)) != 0 {
+			return fmt.Errorf("%s.metadata.labels: invalid value for %q", path, k)
 		}
 	}
 	return nil
@@ -149,7 +161,15 @@ func workerPod(set *v1.WorkerSet, name string, d Defaults) (*corev1.Pod, error) 
 		grace := int64(420)
 		s.TerminationGracePeriodSeconds = &grace
 	}
+	volumes := map[string]bool{}
 	for _, v := range s.Volumes {
+		if len(validation.IsDNS1123Label(v.Name)) > 0 || volumes[v.Name] {
+			return nil, fmt.Errorf("spec.template: invalid or duplicate volume name %q", v.Name)
+		}
+		volumes[v.Name] = true
+		if a := v.PersistentVolumeClaim; a != nil && (a.ClaimName == "" || strings.HasPrefix(a.ClaimName, "data-") && StorageOwner(a.ClaimName) != "") {
+			return nil, fmt.Errorf("spec.template: volume %q has a missing or reserved claim name", v.Name)
+		}
 		if v.HostPath != nil || strings.HasPrefix(v.Name, "pilot-") {
 			return nil, fmt.Errorf("spec.template: hostPath and pilot-* volumes are reserved (%q)", v.Name)
 		}
@@ -166,22 +186,12 @@ func workerPod(set *v1.WorkerSet, name string, d Defaults) (*corev1.Pod, error) 
 	seen := map[string]bool{}
 	for _, group := range [][]corev1.Container{s.InitContainers, s.Containers} {
 		for _, c := range group {
-			if c.Name == "" || seen[c.Name] || strings.HasPrefix(c.Name, "pilot-") {
-				return nil, fmt.Errorf("spec.template: missing, duplicate or reserved container name %q", c.Name)
+			if len(validation.IsDNS1123Label(c.Name)) > 0 || seen[c.Name] || strings.HasPrefix(c.Name, "pilot-") {
+				return nil, fmt.Errorf("spec.template: invalid, duplicate or reserved container name %q", c.Name)
 			}
 			seen[c.Name] = true
-			for _, p := range c.Ports {
-				if p.HostPort != 0 {
-					return nil, fmt.Errorf("spec.template: hostPort on %q would conflict with colocated Workers", c.Name)
-				}
-			}
-			for _, m := range c.VolumeMounts {
-				if m.MountPropagation != nil && *m.MountPropagation == corev1.MountPropagationBidirectional || strings.HasPrefix(m.Name, "pilot-") || (c.Name == "worker" && managedPath(m.MountPath)) {
-					return nil, fmt.Errorf("spec.template: unsafe volume mount %q", m.Name)
-				}
-			}
-			if c.Name != "worker" && c.SecurityContext != nil && c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
-				return nil, fmt.Errorf("spec.template: only worker may be privileged")
+			if err := validateContainer(c, volumes); err != nil {
+				return nil, fmt.Errorf("spec.template: container %q: %w", c.Name, err)
 			}
 		}
 	}
@@ -201,7 +211,7 @@ func workerPod(set *v1.WorkerSet, name string, d Defaults) (*corev1.Pod, error) 
 		return nil, fmt.Errorf("spec.template.spec.containers[worker]: startup, lifecycle, probes and envFrom are managed by Pilot")
 	}
 	for _, e := range worker.Env {
-		if strings.HasPrefix(e.Name, "PILOT_") || strings.HasPrefix(e.Name, "NODE_INFRA_") || e.Name == "POD_IP" || strings.HasPrefix(e.Name, "KUBERNETES_SERVICE_") {
+		if strings.HasPrefix(e.Name, "PILOT_") || strings.HasPrefix(e.Name, "NODE_INFRA_") || e.Name == "POD_IP" || e.Name == "NODE_CONFIG_ENCRYPTION_KEY" || strings.HasPrefix(e.Name, "KUBERNETES_SERVICE_") {
 			return nil, fmt.Errorf("spec.template: worker environment %q is reserved", e.Name)
 		}
 	}
@@ -229,6 +239,9 @@ func workerPod(set *v1.WorkerSet, name string, d Defaults) (*corev1.Pod, error) 
 		return nil, fmt.Errorf("worker must run privileged")
 	}
 	ctx := worker.SecurityContext
+	if ctx.ReadOnlyRootFilesystem != nil && *ctx.ReadOnlyRootFilesystem {
+		return nil, fmt.Errorf("worker requires a writable system image root")
+	}
 	if ctx.RunAsUser != nil && *ctx.RunAsUser != 0 || ctx.RunAsNonRoot != nil && *ctx.RunAsNonRoot {
 		return nil, fmt.Errorf("worker requires uid 0")
 	}

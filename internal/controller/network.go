@@ -3,9 +3,11 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/kuasar-sandbox/piloter/internal/management"
@@ -142,22 +144,45 @@ func (i *instance) endpoints(p *render.Plan, uid string) error {
 func (i *instance) updateSpec(r resource, x, old *obj) error {
 	// API defaulting adds values such as clusterIPs and route filter defaults.
 	// Keep the accepted shape and reconcile if either desired or live data changed.
-	a := old.GetAnnotations()
-	if a == nil {
-		a = map[string]string{}
-	}
-	h := digest([]any{x.Object["spec"], x.GetLabels(), x.GetAnnotations()})
-	if a[prefix+"desired"] == h && a[prefix+"accepted"] == digest(old.Object["spec"]) {
+	labels, a := old.GetLabels(), old.GetAnnotations()
+	accepted := digest(old.Object["spec"])
+	h := i.prepareUpdate(r, x, old)
+	if a[prefix+"desired"] == h && a[prefix+"accepted"] == accepted &&
+		maps.Equal(a, old.GetAnnotations()) && maps.Equal(labels, old.GetLabels()) {
 		return nil
 	}
-	labels := old.GetLabels()
-	if labels == nil {
-		labels = map[string]string{}
+	updated, err := i.api(r).Update(i.ctx, old, m.UpdateOptions{FieldValidation: m.FieldValidationStrict})
+	if err != nil {
+		return err
 	}
-	maps.Copy(labels, x.GetLabels())
-	maps.Copy(a, x.GetAnnotations())
-	old.SetLabels(labels)
+	_, err = i.patch(r, updated, map[string]any{"annotations": map[string]string{prefix + "desired": h, prefix + "accepted": digest(updated.Object["spec"])}})
+	return err
+}
+
+// Keep a list of the keys previously supplied by Pilot, so removing a key in
+// either template also removes it from the object without erasing independent
+// metadata from the Gateway controller, cloud provider, etc.
+func (i *instance) prepareUpdate(r resource, x, old *obj) string {
+	const managed = prefix + "managed-metadata"
+	type keys struct{ Labels, Annotations []string }
+	var previous keys
+	_ = json.Unmarshal([]byte(old.GetAnnotations()[managed]), &previous)
+	merge := func(live, desired map[string]string, remove []string) map[string]string {
+		if live == nil {
+			live = map[string]string{}
+		}
+		for _, k := range remove {
+			delete(live, k)
+		}
+		maps.Copy(live, desired)
+		return live
+	}
+	h := digest([]any{x.Object["spec"], x.GetLabels(), x.GetAnnotations()})
+	metadata, _ := json.Marshal(keys{slices.Sorted(maps.Keys(x.GetLabels())), slices.Sorted(maps.Keys(x.GetAnnotations()))})
+	a := merge(old.GetAnnotations(), x.GetAnnotations(), previous.Annotations)
+	a[managed] = string(metadata)
 	old.SetAnnotations(a)
+	old.SetLabels(merge(old.GetLabels(), x.GetLabels(), previous.Labels))
 	if r == services {
 		live := old.Object["spec"].(map[string]any)
 		incoming := x.Object["spec"].(map[string]any)
@@ -168,12 +193,7 @@ func (i *instance) updateSpec(r resource, x, old *obj) error {
 		}
 	}
 	old.Object["spec"] = x.Object["spec"]
-	updated, err := i.api(r).Update(i.ctx, old, m.UpdateOptions{})
-	if err != nil {
-		return err
-	}
-	_, err = i.patch(r, updated, map[string]any{"annotations": map[string]string{prefix + "desired": h, prefix + "accepted": digest(updated.Object["spec"])}})
-	return err
+	return h
 }
 func objects(data map[string]any, path ...string) []map[string]any {
 	xs, _, _ := u.NestedSlice(data, path...)
@@ -322,8 +342,20 @@ func (i *instance) ingress(p *render.Plan) error {
 	return nil
 }
 
-// checkBackend binds route acceptance to the same live Pod whose local
-// control endpoint authenticated. DNS and TLS are verified by the SDK test.
+// Ready is the local health signal. A replacement only releases the rollout
+// slot once both Services have a ready EndpointSlice for this exact Pod.
+func (i *instance) checkAvailability() {
+	for _, role := range []string{"api", "proxy"} {
+		if err := i.checkBackend(i.w.Name + "-" + role); err != nil {
+			condition(&i.w.Status.Conditions, i.w.Generation, "Available", false, "WaitingForBackend", err.Error())
+			return
+		}
+	}
+	condition(&i.w.Status.Conditions, i.w.Generation, "Available", true, "Serving", "API and Proxy have ready endpoints for the current Pod")
+}
+
+// Bind Service availability and route acceptance to the same live Pod whose
+// local control endpoint authenticated. DNS and TLS are verified separately.
 func (i *instance) checkBackend(service string) error {
 	if i.podState == nil || i.podState.Status.PodIP == "" || i.podState.UID == "" {
 		return fmt.Errorf("waiting for authorized Pod")
@@ -333,15 +365,37 @@ func (i *instance) checkBackend(service string) error {
 		return err
 	}
 	found := false
+	role := strings.TrimPrefix(service, i.w.Name+"-")
+	port := map[string]int64{"api": 3000, "proxy": 3001}[role]
 	for n := range endpoints {
+		if endpoints[n].GetDeletionTimestamp() != nil {
+			continue
+		}
+		portOK := false
+		for _, p := range objects(endpoints[n].Object, "ports") {
+			if p["name"] == role && p["port"] == port && (p["protocol"] == nil || p["protocol"] == "TCP") {
+				portOK = true
+			}
+		}
 		for _, ep := range objects(endpoints[n].Object, "endpoints") {
 			live, ok, _ := u.NestedBool(ep, "conditions", "ready")
-			if ok && !live {
+			terminating, _, _ := u.NestedBool(ep, "conditions", "terminating")
+			if ok && !live || terminating {
 				continue
 			}
+			// Consumers may treat absent readiness as usable. Do not
+			// silently ignore an ambiguous backend next to a healthy one.
+			serving, known, _ := u.NestedBool(ep, "conditions", "serving")
+			if !ok || known && !serving {
+				return fmt.Errorf("%s backend has unconfirmed readiness", service)
+			}
+			kind, _, _ := u.NestedString(ep, "targetRef", "kind")
+			name, _, _ := u.NestedString(ep, "targetRef", "name")
+			ns, _, _ := u.NestedString(ep, "targetRef", "namespace")
 			id, _, _ := u.NestedString(ep, "targetRef", "uid")
 			ips, _, _ := u.NestedStringSlice(ep, "addresses")
-			if id != string(i.podState.UID) || len(ips) == 0 {
+			if !portOK || kind != "Pod" || name != i.w.Name || ns != "" && ns != i.Namespace ||
+				id != string(i.podState.UID) || len(ips) == 0 {
 				return fmt.Errorf("%s has an unexpected backend", service)
 			}
 			for _, ip := range ips {

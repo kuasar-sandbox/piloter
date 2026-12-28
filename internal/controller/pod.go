@@ -78,7 +78,7 @@ func (i *instance) storage() (*obj, []byte, error) {
 		}
 	}
 	if claim == nil {
-		if key != nil || mark != nil || s.DataClaimUID != "" {
+		if key != nil || mark != nil || s.DataClaimUID != "" || s.DataVolumeUID != "" || s.AuthorizedPodUID != "" {
 			return nil, nil, fmt.Errorf("original claim missing for %s", i.w.Name)
 		}
 		t := i.set.Spec.VolumeClaimTemplate.DeepCopy()
@@ -100,7 +100,7 @@ func (i *instance) storage() (*obj, []byte, error) {
 		return nil, nil, fmt.Errorf("claim UID changed")
 	}
 	if key == nil {
-		if mark != nil || s.DataKeyUID != "" {
+		if mark != nil || s.DataKeyUID != "" || s.DataVolumeUID != "" || s.AuthorizedPodUID != "" {
 			return nil, nil, fmt.Errorf("original database key missing")
 		}
 		k := secret("key-"+slot, map[string][]byte{"key": []byte(management.Random())})
@@ -121,41 +121,62 @@ func (i *instance) storage() (*obj, []byte, error) {
 		return nil, nil, fmt.Errorf("invalid persisted encryption key")
 	}
 	if mark != nil {
+		if mark.Object["immutable"] != true || mark.GetUID() == "" || s.DataBindingUID != "" && s.DataBindingUID != mark.GetUID() {
+			return nil, nil, fmt.Errorf("original binding record UID changed")
+		}
 		data, _, _ := unstructured.NestedStringMap(mark.Object, "data")
-		if data["claim"] != string(s.DataClaimUID) || data["key"] != string(s.DataKeyUID) {
+		if data["claim"] != string(s.DataClaimUID) || data["key"] != string(s.DataKeyUID) ||
+			data["volume"] == "" || s.DataVolumeUID != "" && data["volume"] != string(s.DataVolumeUID) {
 			return nil, nil, fmt.Errorf("retained claim or Secret identity mismatch")
 		}
 		s.DataVolumeUID = types.UID(data["volume"])
+		s.DataBindingUID = mark.GetUID()
+	} else if s.DataBindingUID != "" || s.DataVolumeUID != "" || s.AuthorizedPodUID != "" {
+		return nil, nil, fmt.Errorf("original volume binding record missing")
 	}
 	return claim, k.Data["key"], nil
 }
+func (i *instance) boundVolume(c *v.PersistentVolumeClaim) (*v.PersistentVolume, error) {
+	if c.UID == "" || c.UID != i.w.Status.DataClaimUID {
+		return nil, fmt.Errorf("claim UID changed")
+	}
+	if c.Status.Phase != v.ClaimBound || c.Spec.VolumeName == "" {
+		return nil, fmt.Errorf("waiting for bound PVC")
+	}
+	x, err := i.get(pv, c.Spec.VolumeName)
+	if err != nil {
+		return nil, err
+	}
+	if x == nil || x.GetDeletionTimestamp() != nil {
+		return nil, fmt.Errorf("PV unavailable")
+	}
+	vol, err := decode[v.PersistentVolume](x)
+	if err != nil {
+		return nil, err
+	}
+	if vol.Spec.ClaimRef == nil || vol.Spec.ClaimRef.UID != c.UID || vol.Status.Phase != v.VolumeBound {
+		return nil, fmt.Errorf("PV binding mismatch")
+	}
+	s := &i.w.Status
+	if s.DataVolumeUID != "" && s.DataVolumeUID != vol.UID {
+		return nil, fmt.Errorf("bound PV UID changed")
+	}
+	if vol.UID == "" {
+		return nil, fmt.Errorf("bound volume has no UID")
+	}
+	return vol, nil
+}
+
 func (i *instance) recordVolume(claim *obj, node *obj) error {
 	c, err := decode[v.PersistentVolumeClaim](claim)
 	if err != nil {
 		return err
 	}
-	if c.Status.Phase != v.ClaimBound || c.Spec.VolumeName == "" {
-		return fmt.Errorf("waiting for bound PVC")
-	}
-	x, err := i.get(pv, c.Spec.VolumeName)
+	vol, err := i.boundVolume(c)
 	if err != nil {
 		return err
-	}
-	if x == nil || x.GetDeletionTimestamp() != nil {
-		return fmt.Errorf("PV unavailable")
-	}
-	vol, err := decode[v.PersistentVolume](x)
-	if err != nil {
-		return err
-	}
-	if vol.Spec.ClaimRef == nil || vol.Spec.ClaimRef.UID != c.UID || vol.Status.Phase != v.VolumeBound {
-		return fmt.Errorf("PV binding mismatch")
 	}
 	s := &i.w.Status
-	if s.DataVolumeUID != "" && s.DataVolumeUID != vol.UID {
-		return fmt.Errorf("bound PV UID changed")
-	}
-	s.DataVolumeUID = vol.UID
 	data := map[string]string{"claim": string(c.UID), "key": string(s.DataKeyUID), "volume": string(vol.UID)}
 	switch {
 	case vol.Spec.CSI != nil:
@@ -175,17 +196,25 @@ func (i *instance) recordVolume(claim *obj, node *obj) error {
 		return err
 	}
 	if mark == nil {
+		if s.DataBindingUID != "" || s.DataVolumeUID != "" || s.AuthorizedPodUID != "" {
+			return fmt.Errorf("original volume binding record missing")
+		}
 		t := newObject("ConfigMap", "bound-"+i.slot(), cms)
 		t.SetLabels(i.labels())
 		t.Object["immutable"] = true
 		unstructured.SetNestedStringMap(t.Object, data, "data")
-		_, err = i.create(cms, t)
-		return err
+		mark, err = i.create(cms, t)
+		if err != nil {
+			return err
+		}
 	}
 	old, _, _ := unstructured.NestedStringMap(mark.Object, "data")
-	if !maps.Equal(old, data) {
+	if mark.GetDeletionTimestamp() != nil || mark.Object["immutable"] != true || mark.GetUID() == "" ||
+		s.DataBindingUID != "" && s.DataBindingUID != mark.GetUID() || !maps.Equal(old, data) {
 		return fmt.Errorf("stored volume identity mismatch")
 	}
+	s.DataBindingUID = mark.GetUID()
+	s.DataVolumeUID = vol.UID
 	return nil
 }
 
@@ -265,18 +294,22 @@ func (i *instance) pod(plan *render.Plan, key []byte) (*obj, error) {
 	if err := i.access(); err != nil {
 		return nil, err
 	}
-	p := plan.Pod.DeepCopy()
-	spec := &p.Spec
-	main := &spec.Containers[0]
-	for _, vol := range spec.Volumes {
-		if a := vol.PersistentVolumeClaim; a != nil && strings.HasPrefix(a.ClaimName, "data-") {
-			return nil, fmt.Errorf("additional worker data volume is forbidden")
-		}
-	}
 	name, err := i.runtimeSecret(plan, key)
 	if err != nil {
 		return nil, err
 	}
+	out, err := i.podObject(plan, name)
+	if err != nil {
+		return nil, err
+	}
+	return i.create(pods, out)
+}
+
+// podObject is shared by creation and preflight. It must have no side effects.
+func (i *instance) podObject(plan *render.Plan, name string) (*obj, error) {
+	p := plan.Pod.DeepCopy()
+	spec := &p.Spec
+	main := &spec.Containers[0]
 	if p.Labels == nil {
 		p.Labels = map[string]string{}
 	}
@@ -286,6 +319,9 @@ func (i *instance) pod(plan *render.Plan, key []byte) (*obj, error) {
 		p.Annotations = map[string]string{}
 	}
 	p.Annotations[prefix+"runtime-secret"] = name
+	if len(plan.Egress.VNIs) != 0 {
+		p.Annotations[prefix+"initial-areas"] = management.Revision(plan.Areas)
+	}
 	main.Image = i.image
 	spec.ServiceAccountName = i.id()
 	spec.EnableServiceLinks = ptr(false)
@@ -332,6 +368,6 @@ func (i *instance) pod(plan *render.Plan, key []byte) (*obj, error) {
 	}
 	out := encode(p)
 	bind(out, i.x)
-	return i.create(pods, out)
+	return out, nil
 }
 func ptr[T any](x T) *T { return &x }

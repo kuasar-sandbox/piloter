@@ -37,4 +37,13 @@ for entry in operator client localhost; do
 done
 openssl genrsa -out sa.key 2048 2>/dev/null
 openssl rsa -in sa.key -pubout -out sa.pub 2>/dev/null
-python3 -u "$here/integration.py" "$binary"
+case "${PILOT_SUITE:-all}" in
+    all) suites="integration rolling candidates ha" ;;
+    integration|rolling|candidates|ha) suites=$PILOT_SUITE ;;
+    *) echo "unknown PILOT_SUITE" >&2; exit 1 ;;
+esac
+for suite in $suites; do
+    mkdir "$tmp/$suite"
+    cp -- *.key *.pem *.pub "$tmp/$suite/"
+    (cd "$tmp/$suite" && KUBECONFIG="$PWD/client.cfg" python3 -u "$here/$suite.py" "$binary")
+done

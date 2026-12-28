@@ -1,0 +1,15 @@
+apiVersion: pilot.kuasar-sandbox.io/v1alpha1
+kind: WorkerSet
+metadata:
+  name: private
+spec:
+  replicas: 2
+  configMapRef: {name: private-site}
+  secretRef: {name: private-manifest}
+  resources:
+    limits: {cpu: "4", memory: 8Gi}
+  volumeClaimTemplate:
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources:
+        requests: {storage: 32Gi}

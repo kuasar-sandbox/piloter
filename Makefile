@@ -6,6 +6,8 @@ build:
 test:
 	go vet ./...
 	go test -race -count=1 ./...
+	python3 -B test/test_quickstart.py
+	python3 -B test/test_backup.py
 integration: build
 	test/setup.sh ./bin/pilot-ctl
 image: build
