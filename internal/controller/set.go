@@ -128,6 +128,35 @@ func (g *group) resolve(wanted string) (string, error) {
 	}
 	return pin, nil
 }
+
+// The last fully verified group revision is the helper pin. Publishing
+// candidate snapshots must leave the previous helper available for undo.
+// The one status CAS advancing CurrentRevision also commits this choice.
+func (g *group) selectHelper() (string, error) {
+	want := g.set.Spec.HelperImage
+	if want != "" && want == g.Controller.HelperImage {
+		return want, nil
+	}
+	pin := g.HelperImage
+	if current := g.set.Status.CurrentRevision; current != "" {
+		data, err := g.revisionData(current)
+		if err != nil {
+			return "", err
+		}
+		// Pre-generation helpers do not implement current storage guards.
+		if data["renderer"] != nil {
+			pin, _ = data["helper"].(string)
+			if imageDigest(pin) == "" {
+				return "", fmt.Errorf("invalid helper in confirmed revision %s", current)
+			}
+		}
+	}
+	if want != "" && want != pin {
+		return "", fmt.Errorf("spec.helperImage must select the installed helper or keep the current pin")
+	}
+	return pin, nil
+}
+
 func (g *group) config() error {
 	s := g.set.Spec
 	// Installation changes must not roll every existing WorkerSet.
@@ -151,6 +180,11 @@ func (g *group) config() error {
 			g.legacyHelper, _ = data["helper"].(string)
 		}
 	}
+	helper, err := g.selectHelper()
+	if err != nil {
+		return err
+	}
+	g.HelperImage = helper
 	cfg, sec := g.siteConfig, g.siteSecret
 	if s.ConfigMapRef != nil {
 		cfg = s.ConfigMapRef.Name

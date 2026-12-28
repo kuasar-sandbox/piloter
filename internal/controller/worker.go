@@ -85,7 +85,13 @@ func (p *instance) call(action string) (management.State, error) {
 	if err != nil {
 		return management.State{}, err
 	}
-	return management.Client(p.ctx, p.podState.Status.PodIP, p.p.GetUID(), key.Data, action)
+	state, err := management.Client(p.ctx, p.podState.Status.PodIP, p.p.GetUID(), key.Data, action)
+	// The native management service starts only after the directory claim.
+	// This can precede readiness, e.g. during an egress startup failure.
+	if err == nil && p.w.Status.AuthorizedPodUID == p.p.GetUID() {
+		p.w.Status.InitializingData = false
+	}
+	return state, err
 }
 
 // Check the live owner, not the replica count captured in a frozen template.
@@ -358,6 +364,9 @@ func (i *instance) reconcile() error {
 				return i.requestDelete()
 			}
 			return i.blocked("waiting for trustworthy terminated container records")
+		}
+		if main.State.Terminated.Message == management.MissingIdentity && w.Annotations[maintenance] != "true" {
+			return i.blocked("native data identity missing; request maintenance and verify original storage before retrying")
 		}
 		s.StoppedPodUID = uid
 		return i.wait("Stopped", "termination recorded, waiting for volume release")

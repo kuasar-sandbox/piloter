@@ -55,7 +55,7 @@ func TestGenerationPrepareAndCancel(t *testing.T) {
 		t.Fatal("failed to persist candidate", err)
 	}
 	if s.PreviousData == nil || s.PreviousData.Revision != "a" || s.PreviousData.ClaimName != claim ||
-		s.DataClaimName != "" || s.PermitIssued || s.PodRef != nil || i.writers() != "" {
+		s.DataClaimName != "" || s.PermitIssued || s.PodRef != nil || i.writers() != "" || i.initializing() != s.ActiveDataGeneration {
 		t.Fatalf("lost original identity or inherited a writer: %+v", s)
 	}
 	next := i.slot()
@@ -71,7 +71,7 @@ func TestGenerationPrepareAndCancel(t *testing.T) {
 	if changed, err := i.prepareGeneration(false, ""); !changed || err != nil {
 		t.Fatal("could not recover verified pre-permit cancellation", err)
 	}
-	if s.PreviousData != nil || s.DataClaimName != claim || s.ActiveDataGeneration != legacyGeneration || !s.PermitIssued || i.writers() != "pod" {
+	if s.PreviousData != nil || s.DataClaimName != claim || s.ActiveDataGeneration != legacyGeneration || !s.PermitIssued || i.writers() != "pod" || i.initializing() != "" {
 		t.Fatalf("incomplete source restoration: %+v", s)
 	}
 }
@@ -101,6 +101,7 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 	before := *s
 	// Either immutable write may fail after the protected grant. Replay
 	// each independently, including a lost response after writing history.
+	i.podState.Status.ContainerStatuses = []v.ContainerStatus{{Name: "worker", Ready: true}}
 	for _, name := range []string{"bound-" + slot + "-history", "bound-set-0-retired"} {
 		conflict, err := i.create(cms, newObject("ConfigMap", name, cms))
 		if err != nil {
@@ -112,6 +113,10 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 		if err := i.checkUnissued(); err == nil {
 			t.Fatal("cancellation accepted with pending receipts")
 		}
+		if s.InitializingData {
+			t.Fatal("receipt failure lost evidence of successful native initialization")
+		}
+		i.podState.Status.ContainerStatuses = nil
 		if err := i.remove(cms, conflict); err != nil {
 			t.Fatal(err)
 		}
@@ -121,6 +126,9 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 			t.Fatalf("commit pass %d: %v, %+v", pass, err, s)
 		}
 		if pass == 0 {
+			if s.InitializingData {
+				t.Fatal("receipt retry allowed empty storage after native readiness")
+			}
 			// Simulate lost Worker status after both independent receipts.
 			*s = before
 			s.Update.Committed = false
@@ -128,6 +136,17 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 	}
 	if changed, err := i.commitGeneration(); err != nil || changed || !s.Update.Committed {
 		t.Fatal("grant replay should be a no-op", err)
+	}
+	if !s.InitializingData {
+		t.Fatal("a grant alone does not establish native initialization")
+	}
+	i.podState.Status.ContainerStatuses = []v.ContainerStatus{{Name: "worker", Ready: true}, {Name: "sidecar"}}
+	if changed, err := i.commitGeneration(); err != nil || !changed || s.InitializingData {
+		t.Fatal("lost native initialization behind an unhealthy sidecar", err)
+	}
+	i.podState.Status.ContainerStatuses = nil
+	if changed, err := i.commitGeneration(); err != nil || changed || s.InitializingData {
+		t.Fatal("readiness loss reopened initialization", err)
 	}
 	if changed, err := i.prepareGeneration(true, "replace"); err != nil || changed || i.slot() != slot {
 		t.Fatal("same operation must not allocate twice", err)
@@ -193,6 +212,12 @@ func TestGenerationIdentityIncludesWorker(t *testing.T) {
 
 func TestMissingPermitHistoryBlocksReuse(t *testing.T) {
 	i := releasedGeneration(t)
+	ids := i.w.Status.DataWriterUIDs
+	i.w.Status.DataWriterUIDs = nil
+	if _, _, err := i.storage(); err == nil {
+		t.Fatal("treated a granted volume with missing writer history as empty")
+	}
+	i.w.Status.DataWriterUIDs = ids
 	history, err := i.get(cms, "bound-"+i.slot()+"-history")
 	if err != nil || history == nil {
 		t.Fatal("missing fixture receipt", err)

@@ -38,8 +38,8 @@ done
 openssl genrsa -out sa.key 2048 2>/dev/null
 openssl rsa -in sa.key -pubout -out sa.pub 2>/dev/null
 case "${PILOT_SUITE:-all}" in
-    all) suites="integration rolling candidates ha retirement overlap route_removal budget" ;;
-    integration|rolling|candidates|ha|retirement|overlap|route_removal|budget) suites=$PILOT_SUITE ;;
+    all) suites="integration rolling candidates ha retirement overlap route_removal budget data" ;;
+    integration|rolling|candidates|ha|retirement|overlap|route_removal|budget|data) suites=$PILOT_SUITE ;;
     *) echo "unknown PILOT_SUITE" >&2; exit 1 ;;
 esac
 for suite in $suites; do

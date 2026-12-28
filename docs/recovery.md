@@ -6,6 +6,14 @@ Use [backup.py](../hack/backup.py) during a single maintenance window. It create
 
 The WorkerSet, Worker, last stopped Pod, PVC, PV, key Secret, immutable binding ConfigMap and serving ControllerRevision must retain their recorded identities. A scale-down and recreation of the Worker, even with the same ordinal, is a different recovery case. A missing exit record, lost key, replacement volume or conflicting identity needs a separate recovery and fencing decision. Leave the Worker stopped and preserve the evidence.
 
+## Data initialization
+
+The matching Pilot helper checks the data directory under the native lock before writers start. A fresh generation may retry an interrupted first grant with an empty directory while `status.initializingData` is true. The controller closes this window when it observes the native readiness probe or a successful authenticated management call. The approval is scoped to one generation. A directory with an existing identity must always match the set, ordinal and permitted writer history.
+
+For generations with previous grants, an absent initialization flag requires a valid identity. This includes older status records. Confirm [helper adoption](../README.md#upgrade-an-existing-installation) for existing sets. The new operator alone cannot change checks made by a pinned old helper.
+
+The helper refuses a missing identity on an initialized empty volume. When kubelet reports the helper's failure in the default termination message, Pilot holds the failed Pod in `RecoveryBlocked`. Request maintenance, wait for the stopped Worker and detached volume, and investigate the original storage. Restore only a verified point from the same generation. Never synthesize an identity, clear writer history or force the initialization flag. If the termination message is unavailable, the helper still rejects the empty volume on each retry.
+
 ## Prepare
 
 1. Reserve a maintenance window. Prevent other operators and automation from resuming, scaling, reconfiguring or deleting this WorkerSet while the backup is in progress.

@@ -47,6 +47,10 @@ spec:
                   type: string
                   minLength: 1
                   description: Worker system image. Omit to use the installed default.
+                helperImage:
+                  type: string
+                  minLength: 1
+                  description: Select the installed digest-pinned Pilot helper. Omission retains the last helper confirmed by the whole group.
                 resources:
                   type: object
                   description: Per-worker budget shared by the system container and its sandboxes.
@@ -258,6 +262,9 @@ spec:
                     bootstrapped: {type: boolean}
                     started: {type: boolean}
                 activeDataGeneration: {type: string}
+                initializingData:
+                  type: boolean
+                  description: Set only for a new generation until the native process has demonstrated initialization.
                 dataImageDigest: {type: string}
                 previousData:
                   type: object

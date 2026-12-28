@@ -167,6 +167,16 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 		if err != nil {
 			return err
 		}
+		if set.Spec.HelperImage != "" && set.Spec.HelperImage != c.HelperImage {
+			// decodeSet checks just the template. The persisted group status
+			// selects the only other admissible helper.
+			set.UID = raw.GetUID()
+			set.Status.CurrentRevision, _, _ = unstructured.NestedString(raw.Object, "status", "currentRevision")
+			g := group{scope: c, parent: raw, set: set, HelperImage: c.HelperImage}
+			if _, err := g.selectHelper(); err != nil {
+				return err
+			}
+		}
 		if set.Spec.Count() == 0 {
 			return nil
 		}
