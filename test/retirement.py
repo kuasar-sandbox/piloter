@@ -233,9 +233,22 @@ def main():
         act(0, "retire", op)
         converged(0)
         assert it.get(it.LAB)["status"]["currentRevision"] == identity["currentRevision"]
+        for option in ({"propagationPolicy": "Orphan"}, {"orphanDependents": True}):
+            it.request("DELETE", it.LAB, option, (403,))
+        # A second controller can hold finalization after Pilot is done.
+        # Neither form of scale may then revive the deleting owner.
+        hold = "example.com/hold"
+        existing = it.get(it.LAB)["metadata"]["finalizers"]
+        it.patch(it.LAB, {"metadata": {"finalizers": existing + [hold]}})
         it.request("DELETE", it.LAB)
+        it.wait("Pilot finalization", lambda: it.get(it.LAB)["metadata"].get("finalizers") == [hold])
+        for path in (it.LAB, it.LAB + "/scale"):
+            it.request("PATCH", path, {"spec": {"replicas": 1}}, (403,))
+        assert not it.get(it.WORKERS)["items"]
+        it.patch(it.LAB, {"metadata": {"finalizers": []}})
         it.wait("delete empty set", lambda: it.get(it.LAB) is None)
         print("maintained Worker kept sealed evidence; empty group deleted after manual confirmation")
+        print("orphan deletion refused for empty set; spec and /scale cannot revive a deleting group")
 
 
 if __name__ == "__main__":

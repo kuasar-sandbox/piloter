@@ -108,7 +108,9 @@ pilot-ctl worker bootstrap "$worker" -n research --operation "$op"
 
 For **rollback**, restore the source configuration and exact digest. Pilot can resume the source generation only after proving the replacement never received a permit and is no longer using storage. Once a permit was issued, repair that generation first. Returning to a different digest requires another retirement and a third, fresh generation. Resolve `RecoveryBlocked` using original node, container, binding and attachment evidence. Never bypass finalizers or manually remount a retired claim.
 
-For **uninstall**, scale separately to zero and finish each retirement. Re-expansion creates new Workers and empty generations. Before deleting the empty WorkerSet, archive all required inputs and evidence and verify zero actual replicas, no active operation and removal of owned runtime resources. Delete the validating webhook and operator only after the sets are gone. Protect retained resources from namespace deletion.
+For **uninstall**, scale separately to zero and finish each retirement. Re-expansion creates new Workers and empty generations. Before deleting the empty WorkerSet, archive all required inputs and evidence and verify zero actual replicas, no active operation and removal of owned runtime resources. Orphan deletion and changes to a deleting set's spec are rejected. Delete the validating webhook and operator only after the sets are gone. Protect retained resources from namespace deletion.
+
+Before upgrading the operator, freeze changes and complete any ongoing deletions under the installed version. The installer stops before changing CRDs if a WorkerSet is being deleted. Historical deletions may lack the revision inputs and retirement confirmations needed for safe adoption.
 
 ## Develop
 

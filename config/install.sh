@@ -17,6 +17,16 @@ if existing=$(kubectl -n pilot-system get deployment pilot-operator --ignore-not
 else
  exit 1
 fi
+# The previous controller may already have started retiring several Workers
+# under a deleting owner. Finish those operations before changing the CRDs,
+# admission rules or leader. The new controller cannot reconstruct consent.
+if [ -n "$existing" ]; then
+ terminating=$(kubectl -n "$ns" get workersets.pilot.kuasar-sandbox.io -o 'go-template={{range .items}}{{if .metadata.deletionTimestamp}}{{.metadata.name}} {{end}}{{end}}')
+ if [ -n "$terminating" ]; then
+  echo "Finish deleting these WorkerSets with the installed controller before upgrading: $terminating" >&2
+  exit 1
+ fi
+fi
 # A legacy helper checks only the set and ordinal. New generations require
 # the directory guard supplied by this operator build.
 helper=${HELPER_IMAGE:-$PILOT_IMAGE}

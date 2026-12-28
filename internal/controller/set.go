@@ -250,8 +250,17 @@ func (c scope) syncSet(parent *obj) error {
 	}
 	g := group{scope: c, parent: parent, set: set}
 	n := set.Spec.Count()
-	if deleting && n != 0 {
-		return fmt.Errorf("nonempty WorkerSet deletion requires manual recovery")
+	if deleting {
+		if !slices.Contains(set.Finalizers, final) {
+			return nil
+		}
+		if n != 0 || set.Status.Replicas != 0 || set.Status.ActiveWorker != "" || set.Status.ActiveOperationID != "" {
+			return fmt.Errorf("nonempty WorkerSet deletion requires manual recovery")
+		}
+		if err := c.runtimeGone(set); err != nil {
+			return err
+		}
+		return c.protect(sets, parent, false)
 	}
 	if n > 0 {
 		// A missing site input or unresolvable new image must not suspend
@@ -262,12 +271,6 @@ func (c scope) syncSet(parent *obj) error {
 	items, err := c.list(workers, selector)
 	if err != nil {
 		return err
-	}
-	if deleting {
-		if len(items) != 0 {
-			return fmt.Errorf("workers still present during deletion")
-		}
-		return c.protect(sets, parent, false)
 	}
 	byID := map[int32]*obj{}
 	population := map[int32]*v1.Worker{}
@@ -377,7 +380,7 @@ func (c scope) syncSet(parent *obj) error {
 		}()
 	}
 	wg.Wait()
-	ok := status.ReadyReplicas == n && status.Replicas == n && status.UpdatedReplicas == n && status.ActiveWorker == "" && first == nil && !deleting && g.configErr == nil
+	ok := status.ReadyReplicas == n && status.Replicas == n && status.UpdatedReplicas == n && status.ActiveWorker == "" && first == nil && g.configErr == nil
 	reason, msg := "Reconciling", fmt.Sprintf("%d of %d ready", status.ReadyReplicas, n)
 	if k := g.selectOrdinal(ords, population, n); k >= 0 && population[k].Status.Update != nil {
 		op := population[k].Status.Update

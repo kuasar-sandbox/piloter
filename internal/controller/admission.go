@@ -16,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/piloter/internal/render"
 	av "k8s.io/api/admission/v1"
 	v "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	m "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kjson "sigs.k8s.io/json"
@@ -116,6 +117,16 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 	}
 	if kind == "workersets" {
 		if r.Operation == av.Delete {
+			var opts m.DeleteOptions
+			if len(r.Options.Raw) > 0 {
+				if err := json.Unmarshal(r.Options.Raw, &opts); err != nil {
+					return fmt.Errorf("invalid WorkerSet delete options")
+				}
+			}
+			if opts.PropagationPolicy != nil && *opts.PropagationPolicy == m.DeletePropagationOrphan ||
+				opts.OrphanDependents != nil && *opts.OrphanDependents {
+				return fmt.Errorf("orphan deletion would leave managed revision inputs behind")
+			}
 			return c.emptySet(old)
 		}
 		if r.SubResource == "scale" {
@@ -132,6 +143,11 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 			raw = parent
 		} else if !operator && !reflect.DeepEqual(protected(old), protected(raw)) {
 			return fmt.Errorf("reserved WorkerSet fields")
+		}
+		// The last finalizer may be held by another controller. The empty
+		// set must stay empty for the entire interval, including /scale.
+		if old != nil && old.GetDeletionTimestamp() != nil && !reflect.DeepEqual(old.Object["spec"], raw.Object["spec"]) {
+			return fmt.Errorf("cannot change the spec of a deleting WorkerSet")
 		}
 		if operator {
 			return nil
@@ -327,11 +343,21 @@ func (c scope) emptySet(raw *obj) error {
 		return fmt.Errorf("missing WorkerSet identity")
 	}
 	s := set.Status
-	if set.Spec.Count() != 0 || s.Replicas != 0 || s.ActiveWorker != "" || (s.ObservedGeneration != set.Generation && slices.Contains(set.Finalizers, final)) {
+	if set.Spec.Count() != 0 || s.Replicas != 0 || s.ActiveWorker != "" || s.ActiveOperationID != "" || (s.ObservedGeneration != set.Generation && slices.Contains(set.Finalizers, final)) {
 		return fmt.Errorf("scale to zero and complete manual retirement first (actual %d, active %q)", s.Replicas, s.ActiveWorker)
 	}
-	for _, r := range []resource{workers, pods, services} {
+	return c.runtimeGone(set)
+}
+
+// Repeat the live checks when releasing the finalizer. Deletion itself can
+// advance generation, so the initial observedGeneration check belongs only
+// at admission. Retained data is deliberately outside this list.
+func (c scope) runtimeGone(set *v1.WorkerSet) error {
+	for _, r := range []resource{workers, pods, services, routes} {
 		children, err := c.list(r, setID+"="+string(set.UID))
+		if r == routes && apierrors.IsNotFound(err) {
+			continue // Optional Gateway API is not installed.
+		}
 		if err != nil {
 			return err
 		}

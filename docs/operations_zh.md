@@ -159,7 +159,7 @@ kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance-
 
 ### 存量集群接管
 
-1. 暂停变更，在旧控制器上完成或撤销在途操作。已缩零且需要保留业务的旧组先按原流程恢复并备份。记录站点配置、镜像摘要、密钥、卷、原绑定以及 Pod 和节点身份。
+1. 暂停变更，在旧控制器上完成或撤销在途操作。已进入删除状态的组须在原控制器上完成清理，安装脚本发现这类组时会在修改 CRD 前退出。如果发现异常的非空删除，停止切换，保留保护字段和原始凭据，核对旧版执行与业务归属后再处置。新控制器无法补签旧操作的业务确认。已缩零且需要保留业务的旧组先按原流程恢复并备份。记录站点配置、镜像摘要、密钥、卷、原绑定以及 Pod 和节点身份。
 2. 在所有可调度节点导入匹配的双镜像。沿用原 `PILOT_NAMESPACE`，在新安装目录执行 `. ./config/images.env`、`export PILOT_IMAGE WORKER_IMAGE` 和 `config/install.sh`。辅助程序默认使用当前 Operator 镜像，镜像仓库变更也必须保持相同摘要。核对 CRD、Deployment 和准入规则已生效后再开放变更。
 3. 存量原卷经原修订、Pod、镜像和卷身份核验后登记为 `legacy`，保留原名称和不可变绑定。无法核实的历史卷须人工调查。新代次生效后禁止直接降级到仅按序号找卷的旧控制器。
 4. 显式修改已有组的 `spec.image`，若模板也指定 Worker 镜像则一并修改。按上节逐台退役和验收。检查实际运行镜像、组的 `observedGeneration`、当前与目标修订及可用副本，再验证业务流量。
@@ -172,7 +172,7 @@ kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance-
 
 ### 卸载和回收
 
-先单独执行 `kubectl -n research scale workerset/lab --replicas=0`，逐台完成人工退役。检查组已观察到当前规格、实际副本为零、无在途操作和运行子资源。归档站点文件、修订、密钥和卷身份后再删除空组。非空组直接删除会被拒绝。
+先单独执行 `kubectl -n research scale workerset/lab --replicas=0`，逐台完成人工退役。检查组已观察到当前规格、实际副本为零、无在途操作和运行子资源。归档站点文件、修订、密钥和卷身份后再删除空组。非空组直接删除会被拒绝。空组也禁止使用 Orphan 传播策略。删除开始后规格被冻结，待其他控制器释放各自的 finalizer 后才能同名重建。
 
 `status.dataClaimName` 指向 `data-<组 UID>-<序号>-<代次>`，对应 `key-` Secret、`bound-` 不可变绑定及 `-history`、`-retired` 回执。首次启动须使用空目录，后续仅允许同代已授权的写入者。禁止跨版本复制数据库、检查点或缓存。保留卷仍需单独备份。回收由存储管理员另行核准，复核退役记录、无引用、无挂接及 PV 的实际回收策略。控制器不删除 PV。
 
