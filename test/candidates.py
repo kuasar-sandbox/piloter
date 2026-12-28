@@ -84,6 +84,11 @@ def hold_serving_worker(pod, calls):
         api.selectors(api.uid(pod))
 
     site = configmaps + "/lab-site"
+    api.patch(group, {"spec": {"volumeClaimTemplate": {"spec": {"storageClassName": "missing-test"}}}})
+    api.wait("missing storage class", lambda: state("Blocked", "StorageClass"))
+    unchanged()
+    api.patch(group, {"spec": {"volumeClaimTemplate": {"spec": {"storageClassName": "test"}}}})
+    api.wait("restore storage class", lambda: state("Available"))
     unknown = "example.invalid/node-infra@sha256:" + "2" * 64
     api.patch(group, {"spec": {"image": unknown}})
     api.wait("unapproved digest", lambda: state("InvalidSpec", "compatibility"))

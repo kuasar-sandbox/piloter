@@ -80,7 +80,11 @@ func (i *instance) preflightStorage(replace bool) error {
 			return err
 		}
 	}
-	s.ActiveDataGeneration = digest([]string{"check", string(i.w.UID), i.version})
+	if u := s.Update; u != nil && u.TargetRevision == i.version && u.Actions["storage"] == "Replace" {
+		s.ActiveDataGeneration = digest([]string{string(i.w.UID), s.ActiveDataGeneration, i.version, u.OperationID})
+	} else {
+		s.ActiveDataGeneration = digest([]string{"check", string(i.w.UID), i.version})
+	}
 	s.DataClaimName = "data-" + i.slot()
 	s.DataWriterUIDs = nil
 	claim, err := i.claimObject(i.slot())
@@ -94,6 +98,15 @@ func (i *instance) preflightStorage(replace bool) error {
 	}
 	if n, _, _ := unstructured.NestedString(result.Object, "spec", "volumeName"); n != "" {
 		return fmt.Errorf("replacement PVC admission selected an existing volume")
+	}
+	if class, _, _ := unstructured.NestedString(result.Object, "spec", "storageClassName"); class != "" {
+		raw, err := i.Client.Resource(gvr("storage.k8s.io", "v1", "storageclasses")).Get(i.ctx, class, m.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("verify StorageClass %s: %w", class, err)
+		}
+		if raw.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("StorageClass %s terminating", class)
+		}
 	}
 	return validateDataSource(result)
 }

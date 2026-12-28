@@ -66,6 +66,18 @@ func (g *group) preflightNew(k int32) error {
 }
 
 func (g *group) preflight(x *obj, w *v1.Worker) error {
+	if u, old := w.Status.Update, w.Status.PreviousData; u != nil && old != nil && !u.Committed && !u.TargetGranted && g.version == u.SourceRevision {
+		// Do not budget a third data volume to withdraw an unissued attempt.
+		// Validate the recorded source without disturbing the candidate.
+		prior := *w
+		i := instance{group: g, x: x, w: &prior}
+		i.restoreData(old)
+		prior.Status.PreviousData = nil
+		if err := i.verifyReleased(); err != nil {
+			return err
+		}
+		return i.checkCandidate(false, false, true)
+	}
 	action, _, err := g.planChange(x, w)
 	if err != nil {
 		return err

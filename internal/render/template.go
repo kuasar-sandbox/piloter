@@ -14,7 +14,7 @@ import (
 )
 
 // Retained resources outlive their Worker and are keyed by WorkerSet UID.
-var slotName = regexp.MustCompile(`^(data|bound)-([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})-[0-9]+(-[0-9a-f]{24})?(-history|-retired)?$`)
+var slotName = regexp.MustCompile(`^(data|key|bound)-([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})-[0-9]+(-[0-9a-f]{24})?(-history|-retired)?$`)
 
 func StorageOwner(name string) string {
 	if parts := slotName.FindStringSubmatch(name); parts != nil {

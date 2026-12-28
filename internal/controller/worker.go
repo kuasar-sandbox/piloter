@@ -155,6 +155,11 @@ func (i *instance) reconcile() error {
 		if u != nil && u.Phase != "Restoring" {
 			opID = u.OperationID
 			switchData = u.Confirmed && !u.Shrink && !u.Committed
+			// A never-granted Pending Pod may already own a PVC. A changed
+			// claim template must not silently keep the old allocation.
+			if !s.PermitIssued && s.PreviousData == nil && u.Actions["storage"] == "Replace" && u.SourceDataGeneration == s.ActiveDataGeneration {
+				switchData = true
+			}
 		}
 		changed, err := i.prepareGeneration(switchData, opID)
 		if err != nil {

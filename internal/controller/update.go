@@ -98,6 +98,14 @@ func (g *group) observeFrozen(x *obj, w *v1.Worker) error {
 	return f.observeWorker(x, w, true, nil)
 }
 
+// Scaling can withdraw a never-served attempt. The next pass still has
+// to win the conditional cancellation against any concurrent Pod grant.
+func canWithdrawAttempt(w *v1.Worker, replicas int32) bool {
+	s := &w.Status
+	return w.Spec.Ordinal >= replicas && s.Update != nil && !s.Update.Shrink && !s.Update.Confirmed &&
+		!s.PermitIssued && s.CurrentRevision == "" && s.PreviousData == nil && !s.Update.TargetGranted
+}
+
 func (g *group) dispatch(x *obj, k, n, roll int32) error {
 	w, err := decode[v1.Worker](x)
 	if err != nil {
@@ -122,6 +130,10 @@ func (g *group) dispatch(x *obj, k, n, roll int32) error {
 			return g.assign(x, w, w.Spec.RevisionName, "Maintenance")
 		}
 		return g.observeFrozen(x, w)
+	}
+	if canWithdrawAttempt(w, n) {
+		s.Update = nil
+		return g.status(workers, x, *s)
 	}
 	if s.Update != nil {
 		return g.advance(x, w, n)
@@ -234,10 +246,13 @@ func (g *group) advance(x *obj, w *v1.Worker, n int32) error {
 	if pod != nil && pod.GetAnnotations()[issued] != "" && (!s.PermitIssued || s.PreviousData != nil || pod.GetUID() != u.SourcePodUID && !u.TargetGranted && pod.GetLabels()[revLabel] == u.TargetRevision) {
 		return g.observeFrozen(x, w)
 	}
-	rollback := !u.Shrink && !u.Maintenance && !u.Renewal && g.configErr == nil && g.version == u.SourceRevision && u.TargetRevision != g.version
+	rollback := !u.Shrink && !u.Maintenance && !u.Renewal && g.version != "" && g.version == u.SourceRevision && u.TargetRevision != g.version
 	undo := u.Shrink && !u.Confirmed && n != u.TargetReplicas || u.Maintenance && w.Annotations[maintenance] != "true"
 	if (u.Phase != "Restoring" || u.TargetGranted) && (rollback || undo) {
 		if u.Committed || u.TargetGranted && rollback {
+			if g.configErr != nil {
+				return g.observeFrozen(x, w)
+			}
 			if err := g.preflight(x, w); err != nil {
 				return err
 			}

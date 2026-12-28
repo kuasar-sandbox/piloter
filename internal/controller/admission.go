@@ -369,6 +369,9 @@ func (c scope) checkScale(old, raw *obj) error {
 			if err != nil {
 				return err
 			}
+			if canWithdrawAttempt(w, b.Spec.Count()) {
+				return nil
+			}
 			if op := w.Status.Update; op != nil && (!op.Shrink || op.Confirmed || b.Spec.Count() != a.Status.Replicas) {
 				return fmt.Errorf("finish %s operation %s before scaling", w.Name, op.OperationID)
 			}

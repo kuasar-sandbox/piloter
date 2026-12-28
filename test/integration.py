@@ -156,6 +156,10 @@ def start_api():
     for ns in ("research", "outside", "pilot-system"):
         create("/api/v1/namespaces", {"metadata": {"name": ns}})
         create("/api/v1/namespaces/" + ns + "/serviceaccounts", {"metadata": {"name": "default"}})
+    for class_name in ("test", "other-test"):
+        create("/apis/storage.k8s.io/v1/storageclasses", {
+            "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": class_name},
+            "provisioner": "test.example.com", "volumeBindingMode": "WaitForFirstConsumer"})
     manifest = (ROOT / "config/operator.yaml").read_text().replace("MANAGED_NAMESPACE", "research")
     manifest = manifest.replace("PILOT_IMAGE", "example.invalid/piloter" + DIGEST)
     manifest = manifest.replace("HELPER_IMAGE", "example.invalid/piloter" + DIGEST)
@@ -283,6 +287,12 @@ def scaling():
     request("DELETE", PODS + "/lab-1", {"preconditions": {"uid": uid(one)}}, (409,))
     assert uid(get(PODS + "/lab-1")) == uid(replacement)
     assert uid(get(PODS + "/other-0")) == uid(peer)
+    # Even a never-granted Pod can already own a WFFC claim.
+    old_slot = slot("other-0")
+    patch(SETS + "/other", {"spec": {"volumeClaimTemplate": {"spec": {"storageClassName": "other-test"}}}})
+    wait("new claim with same image", lambda: (p := get(PODS + "/other-0")) and uid(p) != uid(peer))
+    assert slot("other-0") != old_slot
+    assert get(CORE + "/persistentvolumeclaims/data-" + slot("other-0"))["spec"]["storageClassName"] == "other-test"
     scale_zero("other")
     request("DELETE", SETS + "/other")
     wait("independent set retirement", lambda: get(SETS + "/other") is None)
