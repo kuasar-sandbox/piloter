@@ -175,6 +175,7 @@ spec:
                 selector: {type: string}
                 currentRevision: {type: string}
                 previousRevision: {type: string}
+                fromZero: {type: boolean}
                 updateRevision: {type: string}
                 areasRevision: {type: string}
                 conditions:

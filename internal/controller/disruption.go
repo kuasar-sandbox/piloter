@@ -121,7 +121,7 @@ func (i *instance) beforeDrain() error {
 		return fmt.Errorf("rollout target changed")
 	}
 	if op != nil && !op.Maintenance {
-		if err := i.checkQuota(op.TargetReplicas, population); err != nil {
+		if err := i.checkQuota(op.TargetReplicas, population, nil); err != nil {
 			return err
 		}
 	}

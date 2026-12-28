@@ -66,7 +66,7 @@ func (b budget) check(quota *v.ResourceQuota) error {
 
 // Recheck before each disruption. This is a feasibility test, not a
 // reservation: continue to enforce real admission and protected grant replay.
-func (g *group) checkQuota(n int32, population map[int32]*v1.Worker) error {
+func (g *group) checkQuota(n int32, population map[int32]*v1.Worker, admitted map[int32]budget) error {
 	items, err := g.list(core("resourcequotas"), "")
 	if err != nil || len(items) == 0 {
 		return err
@@ -80,6 +80,12 @@ func (g *group) checkQuota(n int32, population map[int32]*v1.Worker) error {
 		}
 	} else if err := g.planBudget(b, n, population); err != nil {
 		return err
+	} else if compute, err := computeQuota(items); err != nil {
+		return err
+	} else if compute {
+		if err := g.budgetPods(b, n, population, admitted); err != nil {
+			return err
+		}
 	}
 	return b.checkAll(items)
 }
@@ -161,7 +167,7 @@ func (g *group) planBudget(b budget, n int32, population map[int32]*v1.Worker) e
 	// already switched. A return itself must not budget another round trip.
 	stable := g.set.Status.CurrentRevision
 	var back *group
-	if stable != "" && stable != g.version && g.version != g.set.Status.PreviousRevision {
+	if !g.set.Status.FromZero && stable != "" && stable != g.version && g.version != g.set.Status.PreviousRevision {
 		var err error
 		back, err = g.forRevision(stable)
 		if err != nil {

@@ -88,6 +88,7 @@ type WorkerSetStatus struct {
 	Selector           string             `json:"selector,omitempty"`
 	CurrentRevision    string             `json:"currentRevision,omitempty"`
 	PreviousRevision   string             `json:"previousRevision,omitempty"`
+	FromZero           bool               `json:"fromZero,omitempty"`
 	UpdateRevision     string             `json:"updateRevision,omitempty"`
 	AreasRevision      string             `json:"areasRevision,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`

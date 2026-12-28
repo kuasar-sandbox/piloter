@@ -38,6 +38,7 @@ type group struct {
 	siteConfig, siteSecret string
 	configErr              error
 	quotaBlocked           bool
+	admitted               map[int32]budget
 }
 
 func condition(list *[]m.Condition, gen int64, typ string, ok bool, reason, msg string) {
@@ -301,31 +302,29 @@ func (c scope) syncSet(parent *obj) error {
 		}
 	}
 	slices.SortFunc(ords, func(a, b int32) int { return int(b - a) })
+	// Preserve the historical revision for inspection after scale-to-zero,
+	// without treating retired Workers as the return target of a fresh set.
+	// Persist before adding the first ordinal, including on legacy groups.
+	if status.CurrentRevision != "" && len(population) == 0 && !status.FromZero {
+		status.FromZero = true
+		status.PreviousRevision = ""
+		if n > 0 {
+			condition(&status.Conditions, set.Generation, "Ready", false, "ScalingOut", "starting fresh after scale to zero")
+			return c.status(sets, g.parent, status)
+		}
+	}
 	validInput := g.configErr == nil
 	newPlan := g.version != status.UpdateRevision || status.Replicas != n || status.ObservedGeneration != set.Status.ObservedGeneration
 	if validInput && newPlan && (n > 0 || len(population) > 0) {
-		g.configErr = g.checkQuota(n, population)
-		g.quotaBlocked = g.configErr != nil
+		admitted, err := g.checkCandidates(n, population)
+		g.configErr = err
+		if err == nil {
+			g.configErr = g.checkQuota(n, population, admitted)
+			g.quotaBlocked = g.configErr != nil
+		}
 	}
 	if n > 0 && g.configErr == nil {
-		if newPlan {
-			for k := int32(0); k < n; k++ {
-				if byID[k] == nil {
-					err = g.preflightNew(k)
-				} else if population[k].Spec.RevisionName != g.version {
-					err = g.preflight(byID[k], population[k])
-				} else {
-					err = nil
-				}
-				if err != nil {
-					g.configErr = fmt.Errorf("preflight %s-%d: %w", set.Name, k, err)
-					break
-				}
-			}
-		}
-		if g.configErr == nil {
-			g.configErr = g.commitPin()
-		}
+		g.configErr = g.commitPin()
 		if g.configErr == nil {
 			status.UpdateRevision, status.AreasRevision = g.version, g.areas
 			for k, w := range population {
@@ -407,7 +406,11 @@ func (c scope) syncSet(parent *obj) error {
 	if ok {
 		reason = "Available"
 		if n > 0 {
-			if status.CurrentRevision != status.UpdateRevision {
+			if status.FromZero {
+				status.FromZero = false
+				status.PreviousRevision = ""
+				status.CurrentRevision = status.UpdateRevision
+			} else if status.CurrentRevision != status.UpdateRevision {
 				status.PreviousRevision = status.CurrentRevision
 				status.CurrentRevision = status.UpdateRevision
 			}
