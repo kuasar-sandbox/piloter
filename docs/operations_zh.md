@@ -179,3 +179,7 @@ kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance-
 `status.dataClaimName` 指向 `data-<组 UID>-<序号>-<代次>`，对应 `key-` Secret、`bound-` 不可变绑定及 `-history`、`-retired` 回执。首次启动须使用空目录，后续仅允许同代已授权的写入者。禁止跨版本复制数据库、检查点或缓存。保留卷仍需单独备份。回收由存储管理员另行核准，复核退役记录、无引用、无挂接及 PV 的实际回收策略。控制器不删除 PV。
 
 全部组删除后再卸载准入、Deployment 和 RBAC，仅在所有命名空间都不再使用时移除 CRD。删除命名空间会销毁其中保留的对象。
+
+### 路由退出
+
+更新或缩容删除 HTTPRoute 前，控制器会核验归属和删除准入。发现未清理的 finalizer 时先停止计划。若清理在排空后才延迟，查看 Worker 的 `status.removingRoutes` 及对应 UID。旧对象消失前保持新后端隔离，控制器重启后继续核验。不要强制清除第三方 finalizer。当前受管路由要求网关通过 status 回报状态，依赖第三方修改受管对象 finalizer 的网关需要先验证准入兼容性。旧域名的实际撤销时间仍须在网关侧检查。

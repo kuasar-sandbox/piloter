@@ -295,6 +295,10 @@ spec:
                     hostname: {type: string}
                     routeName: {type: string}
                 proxy: *endpointstatus
+                removingRoutes:
+                  type: object
+                  additionalProperties: {type: string}
+                  description: Owned HTTPRoute names and UIDs awaiting confirmed removal before traffic can return.
                 egress:
                   type: object
                   properties:
