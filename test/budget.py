@@ -160,7 +160,7 @@ def main():
         it.patch(it.LAB, {"spec": {"image": rt.B}})
         it.patch(it.LAB, {"spec": {"replicas": 2}})
         for k in (0, 1):
-            pod, _ = it.pending(k)
+            pod, _ = it.pending(k, expected_image=rt.B)
             roll.provision(group, k)
             roll.start(stack, pod, 146 + k)
             rt.endpoints(pod)
