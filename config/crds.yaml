@@ -50,7 +50,7 @@ spec:
                 helperImage:
                   type: string
                   minLength: 1
-                  description: Select the installed digest-pinned Pilot helper. Omission retains the last selected helper.
+                  description: Select the installed digest-pinned Pilot helper. Omission retains the last helper confirmed by the whole group.
                 resources:
                   type: object
                   description: Per-worker budget shared by the system container and its sandboxes.
@@ -179,6 +179,7 @@ spec:
                 selector: {type: string}
                 currentRevision: {type: string}
                 previousRevision: {type: string}
+                fromZero: {type: boolean}
                 updateRevision: {type: string}
                 areasRevision: {type: string}
                 conditions:

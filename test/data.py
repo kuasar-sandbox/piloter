@@ -13,7 +13,6 @@ NEW = "example.invalid/piloter@sha256:" + "3" * 64
 OLD = "example.invalid/piloter" + it.DIGEST
 WORKER = it.WORKERS + "/lab-0"
 INITIALIZING = it.PREFIX + "initializing-data"
-PIN = it.PREFIX + "helper-pin"
 
 
 def helper(pod):
@@ -69,12 +68,35 @@ def main():
         print("interrupted startup retried within one generation and native readiness closed initialization")
         it.stop(proc)
         it.spawn("operator", it.BINARY, "operator", "--namespace=research", "--kubeconfig=operator.cfg",
-                 "--worker-image=" + rt.A, "--helper-image=" + NEW, "--site-config=lab-site", "--interval=300ms",
+                 "--worker-image=" + rt.A, "--compatible-worker-images=" + rt.B,
+                 "--helper-image=" + NEW, "--site-config=lab-site", "--interval=300ms",
                  f"--webhook-address=127.0.0.1:{it.HOOK}", "--tls-cert=localhost.pem", "--tls-key=localhost.key")
         before = calls.count("/status")
         it.wait("new operator", lambda: calls.count("/status") >= before + 2)
         assert "/drain" not in calls
         it.request("PATCH", it.LAB, {"spec": {"helperImage": rt.B}}, (403,))
+        # A failed helper pull is still an ungranted attempt. The original
+        # helper must remain selectable even with a simultaneous image change.
+        for image, address in ((rt.A, 187), (rt.B, 188)):
+            it.patch(it.LAB, {"spec": {"helperImage": NEW, "image": image}})
+            if image == rt.A:
+                rt.ordinary_stop(retry, done)
+            else:
+                rt.stop(0, retry, done)
+            candidate = rt.next_pod(image)
+            assert helper(candidate) == NEW and not candidate["metadata"]["annotations"].get(it.PREFIX + "authorized")
+            assert it.get(it.LAB)["status"]["currentRevision"] == source["currentRevision"]
+            it.patch(it.LAB, {"spec": {"helperImage": OLD if image == rt.A else None, "image": rt.A}})
+            retry = it.wait("restore original helper", lambda: (pod if
+                (pod := it.get(it.BOUND)) and helper(pod) == OLD else None))
+            assert it.uid(candidate) != it.uid(retry)
+            _, done = roll.start(stack, retry, address)
+            rt.endpoints(retry)
+            rt.converged(1)
+            assert rt.status(0)["currentRevision"] == source["currentRevision"]
+            assert all(rt.status(0)[key] == source[key] for key in rt.FIELDS)
+        print("helper and combined image changes could both be withdrawn before grant")
+
         it.patch(it.LAB, {"spec": {"helperImage": NEW}})
         rt.ordinary_stop(retry, done)
         new, _ = it.pending(0)
@@ -86,7 +108,7 @@ def main():
         assert all(rt.status(0)[key] == source[key] for key in rt.FIELDS)
         it.patch(it.LAB, {"spec": {"helperImage": None}})
         rt.converged(1)
-        assert it.get(it.LAB)["metadata"]["annotations"][PIN] == NEW
+        assert helper(it.get(it.BOUND)) == NEW
         assert it.uid(it.get(it.BOUND)) == it.uid(new)
         it.request("PATCH", it.LAB, {"spec": {"helperImage": OLD}}, (403,))
         print("only explicit helper adoption replaced the Pod, preserving all data identities")

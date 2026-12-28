@@ -38,6 +38,7 @@ type group struct {
 	siteConfig, siteSecret string
 	configErr              error
 	quotaBlocked           bool
+	admitted               map[int32]budget
 }
 
 func condition(list *[]m.Condition, gen int64, typ string, ok bool, reason, msg string) {
@@ -128,20 +129,30 @@ func (g *group) resolve(wanted string) (string, error) {
 	return pin, nil
 }
 
-const helperPin = prefix + "helper-pin"
-
-// A set may opt into the installed helper without adopting any other
-// installation defaults. Removing the request retains its admitted pin.
-func (c scope) selectHelper(parent *obj, want, fallback string) (string, error) {
-	pin := parent.GetAnnotations()[helperPin]
-	if pin == "" {
-		pin = fallback
-	}
-	if want != "" {
-		if want != c.HelperImage && want != pin {
-			return "", fmt.Errorf("spec.helperImage must select the installed helper or keep the current pin")
-		}
+// The last fully verified group revision is the helper pin. Publishing
+// candidate snapshots must leave the previous helper available for undo.
+// The one status CAS advancing CurrentRevision also commits this choice.
+func (g *group) selectHelper() (string, error) {
+	want := g.set.Spec.HelperImage
+	if want != "" && want == g.Controller.HelperImage {
 		return want, nil
+	}
+	pin := g.HelperImage
+	if current := g.set.Status.CurrentRevision; current != "" {
+		data, err := g.revisionData(current)
+		if err != nil {
+			return "", err
+		}
+		// Pre-generation helpers do not implement current storage guards.
+		if data["renderer"] != nil {
+			pin, _ = data["helper"].(string)
+			if imageDigest(pin) == "" {
+				return "", fmt.Errorf("invalid helper in confirmed revision %s", current)
+			}
+		}
+	}
+	if want != "" && want != pin {
+		return "", fmt.Errorf("spec.helperImage must select the installed helper or keep the current pin")
 	}
 	return pin, nil
 }
@@ -169,7 +180,7 @@ func (g *group) config() error {
 			g.legacyHelper, _ = data["helper"].(string)
 		}
 	}
-	helper, err := g.selectHelper(g.parent, s.HelperImage, g.HelperImage)
+	helper, err := g.selectHelper()
 	if err != nil {
 		return err
 	}
@@ -325,31 +336,29 @@ func (c scope) syncSet(parent *obj) error {
 		}
 	}
 	slices.SortFunc(ords, func(a, b int32) int { return int(b - a) })
+	// Preserve the historical revision for inspection after scale-to-zero,
+	// without treating retired Workers as the return target of a fresh set.
+	// Persist before adding the first ordinal, including on legacy groups.
+	if status.CurrentRevision != "" && len(population) == 0 && !status.FromZero {
+		status.FromZero = true
+		status.PreviousRevision = ""
+		if n > 0 {
+			condition(&status.Conditions, set.Generation, "Ready", false, "ScalingOut", "starting fresh after scale to zero")
+			return c.status(sets, g.parent, status)
+		}
+	}
 	validInput := g.configErr == nil
 	newPlan := g.version != status.UpdateRevision || status.Replicas != n || status.ObservedGeneration != set.Status.ObservedGeneration
 	if validInput && newPlan && (n > 0 || len(population) > 0) {
-		g.configErr = g.checkQuota(n, population)
-		g.quotaBlocked = g.configErr != nil
+		admitted, err := g.checkCandidates(n, population)
+		g.configErr = err
+		if err == nil {
+			g.configErr = g.checkQuota(n, population, admitted)
+			g.quotaBlocked = g.configErr != nil
+		}
 	}
 	if n > 0 && g.configErr == nil {
-		if newPlan {
-			for k := int32(0); k < n; k++ {
-				if byID[k] == nil {
-					err = g.preflightNew(k)
-				} else if population[k].Spec.RevisionName != g.version {
-					err = g.preflight(byID[k], population[k])
-				} else {
-					err = nil
-				}
-				if err != nil {
-					g.configErr = fmt.Errorf("preflight %s-%d: %w", set.Name, k, err)
-					break
-				}
-			}
-		}
-		if g.configErr == nil {
-			g.configErr = g.commitPin()
-		}
+		g.configErr = g.commitPin()
 		if g.configErr == nil {
 			status.UpdateRevision, status.AreasRevision = g.version, g.areas
 			for k, w := range population {
@@ -431,7 +440,11 @@ func (c scope) syncSet(parent *obj) error {
 	if ok {
 		reason = "Available"
 		if n > 0 {
-			if status.CurrentRevision != status.UpdateRevision {
+			if status.FromZero {
+				status.FromZero = false
+				status.PreviousRevision = ""
+				status.CurrentRevision = status.UpdateRevision
+			} else if status.CurrentRevision != status.UpdateRevision {
 				status.PreviousRevision = status.CurrentRevision
 				status.CurrentRevision = status.UpdateRevision
 			}

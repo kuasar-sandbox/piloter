@@ -74,3 +74,49 @@ func TestShrinkToZeroRequiresReceiptBudget(t *testing.T) {
 		t.Fatal("lost the active operation needed to handle cancellation")
 	}
 }
+
+func TestAdmittedPodBudget(t *testing.T) {
+	resources := func(cpu, memory string) v.ResourceRequirements {
+		return v.ResourceRequirements{
+			Requests: v.ResourceList{v.ResourceCPU: q.MustParse(cpu), v.ResourceMemory: q.MustParse(memory)},
+			Limits:   v.ResourceList{v.ResourceCPU: q.MustParse(cpu), v.ResourceMemory: q.MustParse("3Gi")},
+		}
+	}
+	p := v.PodSpec{
+		Containers: []v.Container{{Resources: resources("1", "1Gi")}},
+		InitContainers: []v.Container{
+			{Resources: resources("500m", "1Gi"), RestartPolicy: ptr(v.ContainerRestartPolicyAlways)},
+			{Resources: resources("2", "2Gi")},
+		},
+		Overhead: v.ResourceList{v.ResourceCPU: q.MustParse("500m"), v.ResourceMemory: q.MustParse("1Gi")},
+	}
+	next := podCost(p)
+	for k, want := range map[v.ResourceName]string{
+		"cpu": "3", "requests.cpu": "3", "limits.cpu": "3",
+		"memory": "4Gi", "requests.memory": "4Gi", "limits.memory": "7Gi",
+	} {
+		if got := next[k]; got.Cmp(q.MustParse(want)) != 0 {
+			t.Fatalf("%s = %s, expected %s", k, got.String(), want)
+		}
+	}
+	old := podCost(v.PodSpec{Containers: p.Containers})
+	b, delta := budget{}, budget{}
+	for range 3 {
+		b.podStep(delta, next, old)
+	}
+	// Three 1->3 replacements. Requests grow by six. The last dry-run
+	// still sees the final old Pod and needs seven units of headroom.
+	if got := b["requests.cpu"]; got.Cmp(q.MustParse("7")) != 0 {
+		t.Fatal(got)
+	}
+	if got := delta["limits.cpu"]; got.Cmp(q.MustParse("6")) != 0 {
+		t.Fatal(got)
+	}
+	quota := &v.ResourceQuota{}
+	quota.Spec.Hard = v.ResourceList{"requests.cpu": q.MustParse("6")}
+	quota.Status.Hard = quota.Spec.Hard.DeepCopy()
+	quota.Status.Used = v.ResourceList{"requests.cpu": q.MustParse("3")}
+	if err := b.check(quota); err == nil {
+		t.Fatal("independent dry-runs spent the same three free CPUs")
+	}
+}

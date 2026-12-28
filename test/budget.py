@@ -23,7 +23,7 @@ def blocked(name):
         group = it.get(it.LAB)
         return any(c["reason"] == "Blocked" and ("ResourceQuota " + name + ":") in c["message"]
                    and c["observedGeneration"] == group["metadata"]["generation"]
-                   for c in group["status"]["conditions"])
+                   for c in group.get("status", {}).get("conditions", []))
     it.wait("group quota " + name, check, 35)
 
 
@@ -36,7 +36,14 @@ def main():
              "--tls-cert=localhost.pem", "--tls-key=localhost.key")
     it.create("/api/v1/nodes", {"metadata": {"name": "source", "labels": {"example.com/kvm": "yes"}}})
     it.node_ready("True")
+    # The helper init container receives these defaults at admission.
+    it.create(it.CORE + "/limitranges", {"metadata": {"name": "init-defaults"}, "spec": {"limits": [
+        {"type": "Container", "defaultRequest": {"cpu": "100m"}, "default": {"cpu": "200m"}}]}})
+    quota("initial", "requests.cpu", 0, 9)
     group = it.create(it.SETS, it.lab())
+    blocked("initial")
+    assert not it.get(it.WORKERS)["items"]
+    it.request("DELETE", QUOTAS + "/initial")
     pods = [it.pending(k)[0] for k in range(2)]
     it.admission()
     with ExitStack() as stack:
@@ -74,6 +81,17 @@ def main():
                 assert rt.status(k)["currentRevision"] == current
                 assert "/drain" not in histories[k] and "/seal" not in histories[k]
                 assert roll.available(f"lab-{k}")
+
+        # Current 2 x 8, target 2 x 12. Each dry-run fits at 28.
+        # The second dry-run after changing the first needs 32.
+        quota("cpu", "limits.cpu", 16, 28)
+        it.patch(it.LAB, {"spec": {"resources": {"limits": {"cpu": "12"}}}})
+        blocked("cpu")
+        untouched()
+        it.patch(it.LAB, {"spec": {"resources": {"limits": {"cpu": "8"}}}})
+        rt.converged(2)
+        it.request("DELETE", QUOTAS + "/cpu")
+        print("new and replacing Pods checked against aggregate admitted CPU")
 
         maps = len(it.get(it.CORE + "/configmaps")["items"])
         secrets = len(it.get(it.CORE + "/secrets")["items"])
@@ -131,6 +149,25 @@ def main():
             assert int(it.get(QUOTAS + "/exact")["status"]["used"]["persistentvolumeclaims"]) == 3 + j
         assert rt.status(0)["currentRevision"] == current and len(set(claims)) == 3
         print("full A to B to A returned under exact quota using three distinct data generations")
+        # A retired population has no remaining A to return to. A staged
+        # start at B should need two fresh claims and no speculative A.
+        it.patch(it.LAB, {"spec": {"replicas": 0}})
+        rt.stop(0, pod, done)
+        rt.converged(0)
+        assert it.get(it.LAB)["status"]["currentRevision"] == current
+        it.request("DELETE", QUOTAS + "/exact")
+        quota("rebuild", "persistentvolumeclaims", 4, 6)
+        it.patch(it.LAB, {"spec": {"image": rt.B}})
+        it.patch(it.LAB, {"spec": {"replicas": 2}})
+        for k in (0, 1):
+            pod, _ = it.pending(k)
+            roll.provision(group, k)
+            roll.start(stack, pod, 146 + k)
+            rt.endpoints(pod)
+        rt.converged(2)
+        assert not it.get(it.LAB)["status"].get("fromZero")
+        assert int(it.get(QUOTAS + "/rebuild")["status"]["used"]["persistentvolumeclaims"]) == 6
+        print("re-expansion after full retirement charged only the two new claims")
 
 
 if __name__ == "__main__":

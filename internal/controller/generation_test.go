@@ -101,6 +101,7 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 	before := *s
 	// Either immutable write may fail after the protected grant. Replay
 	// each independently, including a lost response after writing history.
+	i.podState.Status.ContainerStatuses = []v.ContainerStatus{{Name: "worker", Ready: true}}
 	for _, name := range []string{"bound-" + slot + "-history", "bound-set-0-retired"} {
 		conflict, err := i.create(cms, newObject("ConfigMap", name, cms))
 		if err != nil {
@@ -112,6 +113,10 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 		if err := i.checkUnissued(); err == nil {
 			t.Fatal("cancellation accepted with pending receipts")
 		}
+		if s.InitializingData {
+			t.Fatal("receipt failure lost evidence of successful native initialization")
+		}
+		i.podState.Status.ContainerStatuses = nil
 		if err := i.remove(cms, conflict); err != nil {
 			t.Fatal(err)
 		}
@@ -121,6 +126,9 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 			t.Fatalf("commit pass %d: %v, %+v", pass, err, s)
 		}
 		if pass == 0 {
+			if s.InitializingData {
+				t.Fatal("receipt retry allowed empty storage after native readiness")
+			}
 			// Simulate lost Worker status after both independent receipts.
 			*s = before
 			s.Update.Committed = false

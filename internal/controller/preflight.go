@@ -172,6 +172,9 @@ func (i *instance) checkCandidate(fresh, replace, checkPlacement bool) error {
 	if err = i.validateDataMount(pod); err != nil {
 		return err
 	}
+	if i.admitted != nil {
+		i.admitted[i.w.Spec.Ordinal] = podCost(pod.Spec)
+	}
 	if err = i.checkEndpoints(p, nil); err != nil {
 		return err
 	}

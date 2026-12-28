@@ -12,6 +12,15 @@ An existing Pod and its runtime Secret are retained for online changes. A
 Service annotation change still creates a revision and may need two snapshot
 Secrets. Pod replacements still require individual creation dry-runs.
 
+Pod budgets use the admitted requests and limits, including admission defaults,
+restartable init containers, the highest init stage and applicable overhead.
+New ordinals consume the full amount. For replacements, each completed step
+contributes the difference between the old and new Pod costs. The next
+dry-run still takes place alongside its source. For example, replacing
+three one-CPU Pods with three three-CPU Pods requires nine CPUs at steady
+state and ten at the final pre-drain dry-run. A six-CPU quota admits each
+initial dry-run individually but blocks the aggregate plan before disruption.
+
 | Action | Additional retained resources |
 | --- | --- |
 | New revision | Missing site and input Secrets, one ControllerRevision |
@@ -49,3 +58,8 @@ cancelled. If a write fails after authorization, status.permitIssued and
 status.receiptPending are both true. Restore quota or resolve the conflicting
 record with the storage administrator. The controller retries the same receipts
 before processing a different intent. Never clear a Pod grant to force reversal.
+
+After full retirement, `status.fromZero` keeps the historical current revision
+available for inspection without reserving return volumes for retired members.
+The next successful group convergence clears that marker. A new generation
+on scale-out never adopts any of the historical claims.

@@ -535,6 +535,11 @@ func (i *instance) commitGeneration() (bool, error) {
 		*s = before
 		return false, err
 	}
+	// Record successful native initialization even when a receipt has to
+	// be retried after this Pod exits and its readiness is no longer visible.
+	if nativeReady(p) {
+		s.InitializingData = false
+	}
 	if !s.PermitIssued || s.ReceiptPending {
 		// Once seen, a protected grant is a fact even if another workload
 		// raced the last quota check. Never expose a cancellation path.
@@ -560,9 +565,6 @@ func (i *instance) commitGeneration() (bool, error) {
 	}
 	s.ReceiptPending = false
 	s.DataWriterUIDs = append(s.DataWriterUIDs, p.UID)
-	if nativeReady(p) {
-		s.InitializingData = false
-	}
 	return true, nil
 }
 

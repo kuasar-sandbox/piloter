@@ -220,6 +220,7 @@ func TestHelperAdoptionPinsOnlyTheSelectedBuild(t *testing.T) {
 	g := frozenGroup(t)
 	old := g.version
 	oldHelper := g.HelperImage
+	g.parent.Object["status"] = map[string]any{"currentRevision": old}
 	adopt := "example.invalid/helper@sha256:" + strings.Repeat("d", 64)
 	g.Controller.HelperImage = adopt
 	change := func(want string) (*group, error) {
@@ -247,6 +248,13 @@ func TestHelperAdoptionPinsOnlyTheSelectedBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.parent = next.parent
+	for _, want := range []string{oldHelper, ""} {
+		still, err := change(want)
+		if err != nil || still.version != old || still.HelperImage != oldHelper {
+			t.Fatal("candidate snapshots overwrote the rollback helper", err)
+		}
+	}
+	g.parent.Object["status"] = map[string]any{"currentRevision": next.version}
 	g.Controller.HelperImage = "example.invalid/helper@sha256:" + strings.Repeat("e", 64)
 	for _, want := range []string{adopt, ""} {
 		still, err := change(want)
