@@ -511,19 +511,21 @@ func (i *instance) commitGeneration() (bool, error) {
 		*s = before
 		return false, err
 	}
-	if !s.PermitIssued {
+	if !s.PermitIssued || s.ReceiptPending {
+		// Once seen, a protected grant is a fact even if another workload
+		// raced the last quota check. Never expose a cancellation path.
+		s.PermitIssued, s.ReceiptPending = true, true
 		id := i.dataSnapshot("")
 		id.Revision = p.Labels[revLabel]
 		if old := s.PreviousData; old != nil {
 			id.OperationID = old.OperationID
 		}
 		if err := i.receipt(id, false); err != nil {
-			*s = before
-			return false, err
+			return false, fmt.Errorf("startup granted, history pending: %w", err)
 		}
 		if old := s.PreviousData; old != nil {
 			if err := i.receipt(old, true); err != nil {
-				return false, err
+				return false, fmt.Errorf("startup granted, retirement receipt pending: %w", err)
 			}
 			if u := s.Update; u != nil && u.OperationID == old.OperationID {
 				u.Committed = true
@@ -532,7 +534,7 @@ func (i *instance) commitGeneration() (bool, error) {
 			s.PreviousData = nil
 		}
 	}
-	s.PermitIssued = true
+	s.ReceiptPending = false
 	s.DataWriterUIDs = append(s.DataWriterUIDs, p.UID)
 	return true, nil
 }

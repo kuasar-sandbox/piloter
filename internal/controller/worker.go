@@ -288,12 +288,12 @@ func (i *instance) reconcile() error {
 	}
 	if granted != "" && (s.ActiveDataGeneration != "" || s.CurrentRevision != "") {
 		changed, err := i.commitGeneration()
-		if err != nil {
-			return i.blocked(err.Error())
-		}
 		if u != nil && uid != u.SourcePodUID && pod.Labels[revLabel] == u.TargetRevision && !u.TargetGranted {
 			u.TargetGranted = true
 			changed = true
+		}
+		if err != nil {
+			return i.blocked(err.Error())
 		}
 		if changed {
 			return i.wait("Starting", "startup grant recorded")
@@ -431,6 +431,11 @@ func (i *instance) reconcile() error {
 		}
 		if pod.Status.Phase == v.PodRunning && s.ContainerID == "" {
 			return i.wait("Starting", "waiting for container ID")
+		}
+		if !s.PermitIssued {
+			if err = i.checkReceiptHeadroom(); err != nil {
+				return i.wait("WaitingForReceipts", err.Error())
+			}
 		}
 		if err = i.checkStart(); err != nil {
 			return i.wait("WaitingForStart", err.Error())

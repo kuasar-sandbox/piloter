@@ -183,3 +183,9 @@ kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance-
 ### 路由退出
 
 更新或缩容删除 HTTPRoute 前，控制器会核验归属和删除准入。发现未清理的 finalizer 时先停止计划。若清理在排空后才延迟，查看 Worker 的 `status.removingRoutes` 及对应 UID。旧对象消失前保持新后端隔离，控制器重启后继续核验。不要强制清除第三方 finalizer。当前受管路由要求网关通过 status 回报状态，依赖第三方修改受管对象 finalizer 的网关需要先验证准入兼容性。旧域名的实际撤销时间仍须在网关侧检查。
+
+### 配额与回执
+
+更新前核对[整组配额预算](quota.md)。控制器需在受管命名空间列举 ResourceQuota，同时核算保留对象、正向换代及退回上个稳定修订所需的新增容量。双副本从两份卷开始，完成全组换代后再全部回退最少需要六份卷。另有历史卷时相应增加。预检不预留容量，特定作用域的配额和底层供给仍依赖实际准入与调度。
+
+`WaitingForReceipts` 表示新代尚未获许可，等待足够的 ConfigMap 配额。`receiptPending=true` 表示已经授权、回执尚未写齐。先恢复配额或核实冲突记录，等待原操作补写完成。禁止根据上次稳定修订直接复用旧卷。

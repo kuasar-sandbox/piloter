@@ -4,7 +4,7 @@
 
 ## 运行
 
-在仓库根目录执行。各组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha|retirement|overlap|route_removal` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
+在仓库根目录执行。各组用例可用 `PILOT_SUITE=integration|rolling|candidates|ha|retirement|overlap|route_removal|budget` 分别运行。默认全部执行。需要 Linux、GNU tar、Python 3.11 或更新版本并启用 TLS 1.3、OpenSSL 和与 Kubernetes 版本匹配的 etcd、kube-apiserver、kubectl。三个 Kubernetes 测试工具可以位于 PATH，也可以通过 `KUBEBUILDER_ASSETS` 指定目录。请保持本机环回端口 9444 空闲。
 
 ```sh
 mkdir -p bin
@@ -46,3 +46,5 @@ python3 test/websocket.py
 `overlap` 在待调度成员缩零、维护停机后取消退役、解除维护与缩容互等、反复请求回退时检查操作号和实际数据身份。扩容测试刻意扣留第一台新增成员的 Proxy 后端，确认下一台尚未创建。
 
 `route_removal` 需要 `PILOT_GATEWAY_CRD`。覆盖删除预检、排空后增加 finalizer、重启和分步清理。验证两条旧路由都消失前保持新后端隔离。
+
+`budget` 覆盖整组配额与回退余量、缩零退役、排空前配额变化、同一 Pod 上的在线更新。用真实 ResourceQuota 准入，测试夹具提供初始用量。

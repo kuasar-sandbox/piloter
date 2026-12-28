@@ -37,6 +37,7 @@ type group struct {
 	usingDefault           bool
 	siteConfig, siteSecret string
 	configErr              error
+	quotaBlocked           bool
 }
 
 func condition(list *[]m.Condition, gen int64, typ string, ok bool, reason, msg string) {
@@ -301,8 +302,13 @@ func (c scope) syncSet(parent *obj) error {
 	}
 	slices.SortFunc(ords, func(a, b int32) int { return int(b - a) })
 	validInput := g.configErr == nil
+	newPlan := g.version != status.UpdateRevision || status.Replicas != n || status.ObservedGeneration != set.Status.ObservedGeneration
+	if validInput && newPlan && (n > 0 || len(population) > 0) {
+		g.configErr = g.checkQuota(n, population)
+		g.quotaBlocked = g.configErr != nil
+	}
 	if n > 0 && g.configErr == nil {
-		if g.version != status.UpdateRevision || status.Replicas < n || status.ObservedGeneration != set.Status.ObservedGeneration {
+		if newPlan {
 			for k := int32(0); k < n; k++ {
 				if byID[k] == nil {
 					err = g.preflightNew(k)
@@ -401,7 +407,10 @@ func (c scope) syncSet(parent *obj) error {
 	if ok {
 		reason = "Available"
 		if n > 0 {
-			status.CurrentRevision = status.UpdateRevision
+			if status.CurrentRevision != status.UpdateRevision {
+				status.PreviousRevision = status.CurrentRevision
+				status.CurrentRevision = status.UpdateRevision
+			}
 		} else {
 			reason = "ScaledToZero"
 		}

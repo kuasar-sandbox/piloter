@@ -99,8 +99,25 @@ func TestGenerationCommitBeforeReadiness(t *testing.T) {
 	}
 	i.podState.Spec.InitContainers[0].Image = i.HelperImage
 	before := *s
+	// Either immutable write may fail after the protected grant. Replay
+	// each independently, including a lost response after writing history.
+	for _, name := range []string{"bound-" + slot + "-history", "bound-set-0-retired"} {
+		conflict, err := i.create(cms, newObject("ConfigMap", name, cms))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := i.commitGeneration(); err == nil || !s.PermitIssued || !s.ReceiptPending || s.PreviousData == nil || s.Update.Committed {
+			t.Fatalf("lost grant or committed prematurely: %+v, %v", s, err)
+		}
+		if err := i.checkUnissued(); err == nil {
+			t.Fatal("cancellation accepted with pending receipts")
+		}
+		if err := i.remove(cms, conflict); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for pass := range 2 {
-		if changed, err := i.commitGeneration(); err != nil || !changed || !s.PermitIssued || s.PreviousData != nil || i.writers() != "new-pod" {
+		if changed, err := i.commitGeneration(); err != nil || !changed || !s.PermitIssued || s.ReceiptPending || s.PreviousData != nil || i.writers() != "new-pod" {
 			t.Fatalf("commit pass %d: %v, %+v", pass, err, s)
 		}
 		if pass == 0 {

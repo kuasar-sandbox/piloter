@@ -47,6 +47,7 @@ func (i *instance) beforeDrain() error {
 	if len(items) != int(n) {
 		return fmt.Errorf("waiting for scaling to finish")
 	}
+	population := make(map[int32]*v1.Worker, len(items))
 	matched := false
 	for j := range items {
 		x := &items[j]
@@ -67,6 +68,7 @@ func (i *instance) beforeDrain() error {
 				return err
 			}
 		}
+		population[w.Spec.Ordinal] = w
 		if w.UID == i.w.UID {
 			matched = true
 			if w.ResourceVersion != i.w.ResourceVersion {
@@ -117,6 +119,11 @@ func (i *instance) beforeDrain() error {
 	}
 	if !matched {
 		return fmt.Errorf("rollout target changed")
+	}
+	if op != nil && !op.Maintenance {
+		if err := i.checkQuota(op.TargetReplicas, population); err != nil {
+			return err
+		}
 	}
 	parent, err := i.get(sets, i.set.Name)
 	if err != nil {
