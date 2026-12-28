@@ -505,11 +505,6 @@ func (i *instance) reconcile() error {
 		}
 		return i.wait("WaitingForBootstrap", "verify credentials, templates and native workload on the new generation")
 	}
-	if pod.Labels[management.Label] != string(uid) {
-		if _, err = i.patch(pods, i.p, map[string]any{"labels": map[string]string{management.Label: string(uid)}}); err != nil {
-			return err
-		}
-	}
 	if err = i.endpoints(plan, string(uid)); err != nil {
 		return err
 	}

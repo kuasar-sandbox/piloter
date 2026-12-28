@@ -156,6 +156,7 @@ type WorkerStatus struct {
 	Allocatable          corev1.ResourceList         `json:"allocatable,omitempty"`
 	API                  EndpointStatus              `json:"api,omitempty"`
 	Proxy                EndpointStatus              `json:"proxy,omitempty"`
+	RemovingRoutes       map[string]types.UID        `json:"removingRoutes,omitempty"`
 	Egress               EgressStatus                `json:"egress,omitempty"`
 	Conditions           []metav1.Condition          `json:"conditions,omitempty"`
 }

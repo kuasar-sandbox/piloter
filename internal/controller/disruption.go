@@ -61,6 +61,12 @@ func (i *instance) beforeDrain() error {
 			w.Spec.Ordinal < 0 || w.Spec.Ordinal >= n || w.Name != i.set.Name+"-"+strconv.Itoa(int(w.Spec.Ordinal)) {
 			return fmt.Errorf("waiting for %s maintenance or retirement", w.Name)
 		}
+		if op != nil && op.Shrink && w.Spec.Ordinal >= op.TargetReplicas {
+			removing := instance{group: i.group, x: x, w: w}
+			if err := removing.checkRouteDeletes(&render.Plan{}); err != nil {
+				return err
+			}
+		}
 		if w.UID == i.w.UID {
 			matched = true
 			if w.ResourceVersion != i.w.ResourceVersion {
@@ -169,6 +175,9 @@ func (i *instance) servingPeer() error {
 	if err := i.recordVolume(claim, node); err != nil {
 		return err
 	}
+	if err := i.routeRemovalBarrier(nil); err != nil {
+		return err
+	}
 	for _, name := range []string{s.API.RouteName, s.Proxy.RouteName} {
 		if name == "" {
 			continue
@@ -216,6 +225,9 @@ func (i *instance) servingPeer() error {
 // in reconcile, and the authenticated control endpoint is running.
 func (i *instance) restoreServingPod() error {
 	pod, s := i.podState, &i.w.Status
+	if err := i.routeRemovalBarrier(nil); err != nil {
+		return err
+	}
 	uid := string(pod.UID)
 	if s.CurrentRevision == "" || pod.Labels[revLabel] != s.CurrentRevision || pod.Annotations[management.Permit] != uid {
 		return fmt.Errorf("waiting for the authorized current revision")

@@ -77,8 +77,87 @@ func (i *instance) detach(uid types.UID) error {
 	}
 	return pending
 }
+
+// A deleted route can still reference the stable Service name until its
+// finalizers complete. Persist the original UID before DELETE and check both
+// names even if an older operator already cleared the route status. A nil
+// plan is a read-only check for a peer or a recovering execution.
+func (i *instance) routeRemovalBarrier(p *render.Plan) error {
+	s := &i.w.Status
+	if p == nil && len(s.RemovingRoutes) != 0 {
+		return fmt.Errorf("waiting for HTTPRoute removal")
+	}
+	var waiting error
+	for _, role := range []string{"proxy", "api"} {
+		name := i.w.Name + "-" + role
+		id := s.RemovingRoutes[name]
+		previous := name == s.API.RouteName || name == s.Proxy.RouteName
+		wanted := previous
+		if p != nil {
+			wanted = routeNamed(p, name) != nil
+		}
+		if wanted && id == "" {
+			continue
+		}
+		old, err := i.get(routes, name)
+		if err != nil {
+			return err
+		}
+		if old == nil { // Includes clusters without the optional Gateway API.
+			delete(s.RemovingRoutes, name)
+			continue
+		}
+		if !m.IsControlledBy(old, i.x) {
+			if previous || id != "" {
+				return fmt.Errorf("HTTPRoute %s changed owner during removal", name)
+			}
+			continue
+		}
+		if p == nil {
+			return fmt.Errorf("unexpected owned HTTPRoute %s", name)
+		}
+		if id != "" && old.GetUID() != id {
+			return fmt.Errorf("HTTPRoute %s changed UID during removal", name)
+		}
+		if wanted && old.GetDeletionTimestamp() == nil {
+			// A rollback cancelled the removal before DELETE was accepted.
+			delete(s.RemovingRoutes, name)
+			continue
+		}
+		if id == "" {
+			if s.RemovingRoutes == nil {
+				s.RemovingRoutes = make(map[string]types.UID)
+			}
+			s.RemovingRoutes[name] = old.GetUID()
+		} else if old.GetDeletionTimestamp() == nil {
+			if err := i.remove(routes, old); err != nil {
+				return err
+			}
+		}
+		waiting = fmt.Errorf("waiting for HTTPRoute %s (%s) removal, finalizers %v", name, old.GetUID(), old.GetFinalizers())
+	}
+	return waiting
+}
+
 func (i *instance) endpoints(p *render.Plan, uid string) error {
 	s := &i.w.Status
+	cleanup := i.routeRemovalBarrier(p)
+	if cleanup != nil {
+		condition(&s.Conditions, i.w.Generation, "GatewayReady", false, "RemovingRoutes", cleanup.Error())
+		if uid != "pending" {
+			if len(s.RemovingRoutes) != 0 {
+				if err := i.detach(i.p.GetUID()); err != nil {
+					return err
+				}
+			}
+			return cleanup
+		}
+	}
+	if uid != "pending" && i.p.GetLabels()[management.Label] != uid {
+		if _, err := i.patch(pods, i.p, map[string]any{"labels": map[string]string{management.Label: uid}}); err != nil {
+			return err
+		}
+	}
 	for _, svc := range p.Services {
 		svc.Spec.Selector = map[string]string{management.Label: uid, workerID: string(i.w.UID), setID: string(i.set.UID)}
 		x := encode(svc)
@@ -107,10 +186,14 @@ func (i *instance) endpoints(p *render.Plan, uid string) error {
 			return err
 		}
 	}
-	hadRoutes := s.API.RouteName != "" || s.Proxy.RouteName != ""
+	// A replacement may start behind pending selectors. Do not lose the
+	// previous names or publish the new route pair while cleanup is pending.
+	if cleanup != nil {
+		return nil
+	}
 	s.API = p.API
 	s.Proxy = p.Proxy
-	if len(p.Routes) == 0 && !hadRoutes && meta.FindStatusCondition(s.Conditions, "GatewayReady") == nil {
+	if len(p.Routes) == 0 {
 		meta.RemoveStatusCondition(&s.Conditions, "GatewayReady")
 		return nil
 	}
@@ -129,17 +212,13 @@ func (i *instance) endpoints(p *render.Plan, uid string) error {
 		condition(&s.Conditions, i.w.Generation, "GatewayReady", false, "WaitingForRoutes", err.Error())
 		return nil
 	}
-	if len(p.Routes) == 0 {
-		meta.RemoveStatusCondition(&s.Conditions, "GatewayReady")
-	} else {
-		for _, route := range p.Routes {
-			if err := i.checkBackend(route.GetName()); err != nil {
-				condition(&s.Conditions, i.w.Generation, "GatewayReady", false, "WaitingForBackend", err.Error())
-				return nil
-			}
+	for _, route := range p.Routes {
+		if err := i.checkBackend(route.GetName()); err != nil {
+			condition(&s.Conditions, i.w.Generation, "GatewayReady", false, "WaitingForBackend", err.Error())
+			return nil
 		}
-		condition(&s.Conditions, i.w.Generation, "GatewayReady", true, "Resolved", "target parents accepted routes to worker-specific backends")
 	}
+	condition(&s.Conditions, i.w.Generation, "GatewayReady", true, "Resolved", "target parents accepted routes to worker-specific backends")
 	return nil
 }
 func (i *instance) updateSpec(r resource, x, old *obj) error {
@@ -252,6 +331,9 @@ func conflict(x, y *obj) bool {
 	return false
 }
 func resolved(x *obj) bool {
+	if x.GetDeletionTimestamp() != nil {
+		return false
+	}
 	expected := objects(x.Object, "spec", "parentRefs")
 	if len(expected) == 0 {
 		return false
@@ -284,10 +366,6 @@ func (i *instance) ingress(p *render.Plan) error {
 	all, err := i.Client.Resource(routes).List(i.ctx, m.ListOptions{})
 	if err != nil {
 		return err
-	}
-	desired := map[string]bool{}
-	for _, x := range p.Routes {
-		desired[x.GetName()] = true
 	}
 	for _, x := range p.Routes {
 		for j := range all.Items {
@@ -322,20 +400,6 @@ func (i *instance) ingress(p *render.Plan) error {
 			}
 		}
 	}
-	for _, role := range []string{"proxy", "api"} {
-		name := i.w.Name + "-" + role
-		if desired[name] {
-			continue
-		}
-		for j := range all.Items {
-			old := &all.Items[j]
-			if old.GetName() == name && old.GetNamespace() == i.Namespace && m.IsControlledBy(old, i.x) {
-				if err = i.remove(routes, old); err != nil {
-					return err
-				}
-			}
-		}
-	}
 	for _, x := range p.Routes {
 		old, err := i.owned(routes, x, i.x)
 		if err != nil {
@@ -359,6 +423,10 @@ func (i *instance) ingress(p *render.Plan) error {
 // slot once both Services have a ready EndpointSlice for this exact Pod.
 func (i *instance) checkAvailability() {
 	s := &i.w.Status
+	if len(s.RemovingRoutes) != 0 {
+		condition(&s.Conditions, i.w.Generation, "Available", false, "RemovingRoutes", "waiting for HTTPRoute removal")
+		return
+	}
 	if s.API.RouteName != "" || s.Proxy.RouteName != "" {
 		gateway := meta.FindStatusCondition(s.Conditions, "GatewayReady")
 		if gateway == nil || gateway.Status != m.ConditionTrue || gateway.ObservedGeneration != i.w.Generation {
@@ -437,10 +505,44 @@ func (i *instance) checkBackend(service string) error {
 	return nil
 }
 
+// The admission policy protects managed metadata. An external finalizer has
+// no guaranteed release path under that policy, even if DELETE is accepted.
+// Check removals while the original execution can still serve.
+func (i *instance) checkRouteDeletes(p *render.Plan) error {
+	for _, name := range []string{i.w.Status.Proxy.RouteName, i.w.Status.API.RouteName} {
+		if name == "" || routeNamed(p, name) != nil {
+			continue
+		}
+		old, err := i.get(routes, name)
+		if err != nil {
+			return err
+		}
+		if old == nil {
+			continue
+		}
+		if err := checkOwner(old, i.x); err != nil {
+			return err
+		}
+		if old.GetDeletionTimestamp() != nil || len(old.GetFinalizers()) != 0 {
+			return fmt.Errorf("cannot verify removal of HTTPRoute %s, finalizers %v", name, old.GetFinalizers())
+		}
+		uid := old.GetUID()
+		if err := i.api(routes).Delete(i.ctx, name, m.DeleteOptions{
+			Preconditions: &m.Preconditions{UID: &uid}, DryRun: []string{m.DryRunAll},
+		}); err != nil {
+			return fmt.Errorf("HTTPRoute %s deletion dry-run: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // Validate before the first Service write or drain. Existing accepted parents
 // provide stronger evidence than a Gateway lookup. For a new parent, dry-run
 // of HTTPRoute alone cannot distinguish a working Gateway from a typo.
 func (i *instance) checkIngress(p *render.Plan) error {
+	if err := i.checkRouteDeletes(p); err != nil {
+		return err
+	}
 	if len(p.Routes) == 0 {
 		return nil
 	}
