@@ -60,6 +60,9 @@ func TestEgressRollbackAfterLostReceipt(t *testing.T) {
 			if pending, err := i.syncEgress(b, tc.ready); err != nil || !pending || projected() != i.areas {
 				t.Fatal("B was not published after invalidation", err)
 			}
+			if i.p.GetAnnotations()[prefix+"requested-areas"] != i.areas {
+				t.Fatal("kubelet refresh for B not requested")
+			}
 			saved, err := i.get(workers, i.w.Name)
 			if err != nil {
 				t.Fatal(err)
@@ -75,6 +78,9 @@ func TestEgressRollbackAfterLostReceipt(t *testing.T) {
 			i.areas = a
 			if pending, err := i.syncEgress(plan, tc.ready); err != nil || !pending || projected() != a {
 				t.Fatal("rollback trusted the stale receipt", err)
+			}
+			if i.p.GetAnnotations()[prefix+"requested-areas"] != a {
+				t.Fatal("kubelet refresh for A not requested on rollback")
 			}
 			// Without the management credential, the reload must be attempted
 			// and must keep A unconfirmed until a later successful response.

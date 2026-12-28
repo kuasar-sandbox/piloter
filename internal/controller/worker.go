@@ -451,6 +451,21 @@ func (i *instance) syncEgress(plan *render.Plan, podReady bool) (pending bool, e
 		s.Egress = v1.EgressStatus{}
 		return false, nil
 	}
+	// A ConfigMap update alone can wait for the next periodic volume
+	// sync. Notify kubelet after publication, including on rollback.
+	// The annotation only requests a refresh. Only reload can confirm it.
+	const requested = prefix + "requested-areas"
+	last := i.p.GetAnnotations()[requested]
+	if last == "" {
+		last = initial
+	}
+	if last != i.areas {
+		patched, err := i.patch(pods, i.p, map[string]any{"annotations": map[string]string{requested: i.areas}})
+		if err != nil {
+			return false, err
+		}
+		i.p = patched
+	}
 	if !podReady && !retryEgress(s, i.areas, initial) {
 		return false, nil
 	}
