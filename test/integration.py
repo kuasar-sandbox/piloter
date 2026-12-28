@@ -199,7 +199,7 @@ def lab():
     }
 
 
-def pending(ordinal):
+def pending(ordinal, expected_image=None):
     name = f"lab-{ordinal}"
     pod = wait(name + " Pod", lambda: get(PODS + "/" + name))
     worker = wait(name + " Worker", lambda: get(WORKERS + "/" + name))
@@ -209,7 +209,10 @@ def pending(ordinal):
     assert spec["restartPolicy"] == "Never"
     assert spec["terminationGracePeriodSeconds"] == 420
     main = spec["containers"][0]
-    assert main["image"].endswith(DIGEST)
+    if expected_image is None:
+        assert main["image"].endswith(DIGEST)
+    else:
+        assert main["image"] == expected_image
     assert main["resources"]["limits"] == main["resources"]["requests"]
     assert main["readinessProbe"]["exec"]["command"][-1] == "health"
     assert not pod["metadata"]["annotations"].get(PREFIX + "authorized")
