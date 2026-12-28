@@ -40,7 +40,14 @@ The test creates and deletes a disposable sandbox. Set `SANDBOX_USER=root` for m
 
 Pilot validates embedded Kubernetes fields, the site storage and socket contract, and each ordinal's generated endpoints. Before dispatching a new Pod revision, it issues API server dry-runs for that ordinal. Allow quota headroom for the extra Pod evaluated in dry-run. An `InvalidSpec` or `Blocked` group condition identifies a rejected change. Image availability, actual volume attachment and node capacity require live checks. Specify a qualified manifest digest for private registries. The installer retains previous pins across upgrades. Explicitly approved additional images go in `COMPATIBLE_WORKER_IMAGES` as comma-separated, fully qualified digest references.
 
-Rollouts include automatic renewal of the per-Pod credentials during their final 30 days. A new revision or rollback reuses the active ordinal until both Service backends are available. Back up the original site inputs and database key before changes. A ControllerRevision stores references and digests. To revert, restore the exact prior site files, helper and Worker digest. RC.1 upgrades can change the generated Conductor revision and initiate a rolling replacement.
+Rollouts include automatic renewal of the per-Pod credentials during their final 30 days. A new revision or rollback reuses the active ordinal until both Service backends are available. Back up the original site inputs and database key before changes. A ControllerRevision stores references and digests. To revert, restore the exact prior site files, helper and Worker digest. Changes to generated Conductor settings can trigger a rolling replacement.
+
+### Upgrade from RC.1
+
+1. Schedule a maintenance window, [rehearse recovery](docs/recovery.md) and retain the original site files, claims, keys, bindings and image references. Verify the new candidate and import both images on every eligible node.
+2. In the new installation directory, source `config/images.env`, export `PILOT_IMAGE` and `WORKER_IMAGE`, then run `HELPER_IMAGE="$PILOT_IMAGE" config/install.sh` with the original `PILOT_NAMESPACE`. This explicitly selects the matching in-Pod helper. The installer otherwise retains the previous helper.
+3. Set `spec.image` on each existing WorkerSet to the new `WORKER_IMAGE`. If the template specifies the worker container image, update that field in the same edit. Updating only the operator leaves the old Worker digest pinned, including after Pod replacement. The RC.1 image lacks the new CRI startup and egress recovery behavior.
+4. Check that the WorkerSet has observed the new generation, all Workers are available and the current and update revisions match. Inspect the `worker` and `pilot-install` images in every Pod against the new digest pair. For local egress, also check `EgressReady` and the applied Area revision before testing traffic.
 
 | Signal | What it verifies |
 | --- | --- |

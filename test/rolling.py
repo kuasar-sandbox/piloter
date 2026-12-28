@@ -12,6 +12,7 @@ from pathlib import Path
 import ssl
 import subprocess
 import sys
+import time
 
 import integration as it
 
@@ -184,7 +185,46 @@ def main():
         assert it.uid(it.get(mark)) == it.get(it.WORKERS + "/lab-1")["status"]["dataBindingUID"]
         print("same-Node Workers available, initial Area recovery and binding marker protected")
 
+        # Drop the peer's Proxy after dispatch, *before* the next sync.
+        # Worker.status still reports Available. There must be no first drain.
+        worker = it.WORKERS + "/lab-1"
+        old_target = it.get(worker)["spec"]["revisionName"]
         update(7)
+        deadline = time.monotonic() + 20
+        while it.get(worker)["spec"]["revisionName"] == old_target:
+            assert time.monotonic() < deadline, "target was not assigned"
+            time.sleep(0.01)
+        it.request("DELETE", SLICES + "/lab-0-proxy")
+        it.wait("Proxy loss observed", lambda: not available("lab-0"))
+        assert available("lab-1") and "/drain" not in high_calls
+
+        # Placement fields are intentionally outside the content revision.
+        # Change one after dispatch and verify admission is repeated.
+        def tolerations(value):
+            it.patch(it.LAB, {"spec": {"template": {"spec": {"tolerations": value}}}})
+
+        tolerations([{"key": "x", "operator": "Invalid"}])
+        endpoint(low, "2001:db8::71", "proxy")
+        it.wait("peer back", lambda: available("lab-0"))
+        it.wait("late candidate rejection", lambda: any(
+            c.get("reason") == "Blocked" and "tolerations" in c["message"]
+            for c in it.get(it.LAB)["status"]["conditions"]))
+        assert "/drain" not in high_calls and available("lab-1")
+        # Loss of the original Node detaches both versions. Restoring the
+        # same Node must also restore the older revision's Service selectors.
+        it.node_ready("False")
+        it.wait("detached peers", lambda: all(it.reason(n) == "RecoveryBlocked"
+                                             for n in ("lab-0", "lab-1")))
+        it.node_ready("True")
+        it.wait("old revision available again", lambda: available("lab-0") and available("lab-1"))
+        for name, pod in (("lab-0", low), ("lab-1", high)):
+            assert it.get(it.PODS + "/" + name)["metadata"]["labels"][it.PREFIX + "pod-uid"] == it.uid(pod)
+            for role in ("api", "proxy"):
+                svc = it.get(it.SERVICES + "/" + name + "-" + role)
+                assert svc["spec"]["selector"][it.PREFIX + "pod-uid"] == it.uid(pod)
+        assert "/drain" not in high_calls and "/drain" not in low_calls
+        print("live peer loss and late candidate rejection prevented drain, old backends restored")
+        tolerations(None)
         it.wait("A to B high ordinal draining", lambda: it.reason("lab-1") == "Draining")
         assert "/drain" not in low_calls
         finish.set()

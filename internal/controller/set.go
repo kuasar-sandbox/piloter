@@ -252,7 +252,12 @@ func available(w *v1.Worker) bool {
 		meta.IsStatusConditionTrue(w.Status.Conditions, "Available")
 }
 
-func (r *rollout) consider(w *v1.Worker, version string) {
+func (r *rollout) consider(w *v1.Worker, version string, replicas int32) {
+	if w.Spec.Ordinal >= replicas {
+		// Finish a scale-down before starting another voluntary disruption.
+		r.paused = true
+		return
+	}
 	k := w.Spec.Ordinal
 	if w.Annotations[maintenance] == "true" || w.Spec.DesiredState != "Running" || w.DeletionTimestamp != nil {
 		if w.Status.CurrentRevision != "" {
@@ -354,9 +359,9 @@ func (c scope) syncSet(parent *obj) error {
 		if available(w) {
 			status.ReadyReplicas++
 		}
-		if g.configErr == nil && k < n {
-			progress.consider(w, g.version)
-			if w.Annotations[maintenance] != "true" && w.Spec.RevisionName == g.version && w.Status.CurrentRevision == g.version {
+		if g.configErr == nil {
+			progress.consider(w, g.version, n)
+			if k < n && w.Annotations[maintenance] != "true" && w.Spec.RevisionName == g.version && w.Status.CurrentRevision == g.version {
 				status.UpdatedReplicas++
 			}
 		}
@@ -488,5 +493,5 @@ func (g group) observeWorker(x *obj, w *v1.Worker, hold bool, candidateErr error
 		w.Status.ObservedGeneration = w.Generation
 		err = errors.Join(err, g.status(workers, x, w.Status))
 	}
-	return errors.Join(candidateErr, err)
+	return errors.Join(candidateErr, run.rolloutErr, err)
 }

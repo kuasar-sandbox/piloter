@@ -27,6 +27,7 @@ type instance struct {
 	podState        *v.Pod
 	deleted         bool
 	holdReplacement bool
+	rolloutErr      error
 }
 
 func (i *instance) wait(reason, msg string) error {
@@ -275,6 +276,23 @@ func (i *instance) reconcile() error {
 		}
 		return i.wait("Binding", err.Error())
 	}
+	if replace && running && s.CurrentRevision != "" {
+		// Ready=False may just be a transient error. Ask the original
+		// process whether the disruption has actually started.
+		state, err := i.call("status")
+		if err != nil {
+			return i.blocked(err.Error())
+		}
+		switch state.Phase {
+		case "running":
+			i.rolloutErr = i.beforeDrain()
+			replace = i.rolloutErr == nil
+		case "draining", "sealed":
+			// Finish an existing retirement even if a peer went away.
+		default:
+			return i.wait("DrainBlocked", "unknown maintenance phase")
+		}
+	}
 	if replace {
 		state, err := i.call("drain")
 		if err != nil {
@@ -301,7 +319,7 @@ func (i *instance) reconcile() error {
 	// Check the old revision without applying a different revision's plan.
 	// This also refreshes endpoint evidence after controller restarts.
 	if i.configErr != nil || w.Spec.RevisionName != i.version || outdated {
-		if !authorized || !ready(pod) || pod.Labels[management.Label] != string(uid) {
+		if !authorized || !ready(pod) {
 			return i.wait("WaitingForUpdate", "waiting for current revision")
 		}
 		state, err := i.call("status")
@@ -310,6 +328,9 @@ func (i *instance) reconcile() error {
 		}
 		if state.Phase != "running" {
 			return i.wait("WaitingForUpdate", "current revision is not serving")
+		}
+		if err := i.restoreServingPod(); err != nil {
+			return i.wait("WaitingForUpdate", err.Error())
 		}
 		condition(&s.Conditions, w.Generation, "Ready", true, "Available", "authenticated Conductor and Proxy ready")
 		i.checkAvailability()
@@ -343,15 +364,15 @@ func (i *instance) reconcile() error {
 		}
 		return i.wait("Starting", "startup authorized")
 	}
-	if err = i.network(plan); err != nil {
-		return err
-	}
 	if !ready(pod) {
-		// Failed egress can itself hold readiness down. Do not wait for
-		// readiness to recover before retrying a previously attempted reload.
+		// Failed egress can itself hold readiness down. Retry a pending
+		// configuration even while the Pod is absent from the Services.
 		detachErr := i.detach(uid)
-		initial := pod.Annotations[prefix+"initial-areas"]
-		if len(plan.Egress.VNIs) > 0 && retryEgress(s, i.areas, initial) && !i.applyEgress(plan) {
+		pending, err := i.syncEgress(plan, false)
+		if err != nil {
+			return err
+		}
+		if pending {
 			i.wait("ConfiguringEgress", "waiting for local Area confirmation")
 			return detachErr
 		}
@@ -364,19 +385,15 @@ func (i *instance) reconcile() error {
 	if err != nil {
 		return i.blocked(err.Error())
 	}
-	if len(plan.Egress.VNIs) > 0 {
-		if s.Egress.AppliedAreasRevision != i.areas || !meta.IsStatusConditionTrue(s.Conditions, "EgressReady") {
-			if !i.applyEgress(plan) {
-				if err := i.detach(uid); err != nil {
-					return err
-				}
-				return i.wait("ConfiguringEgress", "waiting for local Area confirmation")
-			}
+	pending, err := i.syncEgress(plan, true)
+	if err != nil {
+		return err
+	}
+	if pending {
+		if err := i.detach(uid); err != nil {
+			return err
 		}
-		condition(&s.Conditions, w.Generation, "EgressReady", true, "Applied", i.areas)
-	} else {
-		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
-		s.Egress = v1.EgressStatus{}
+		return i.wait("ConfiguringEgress", "waiting for local Area confirmation")
 	}
 	if state.Phase != "running" {
 		if _, err = i.call("health"); err != nil {
@@ -408,11 +425,49 @@ func (i *instance) reconcile() error {
 	i.checkAvailability()
 	return nil
 }
+
+// syncEgress returns pending until the serving process confirms the projection.
+// Invalidate an old receipt in a separate reconciliation before publishing B.
+// Otherwise a crash after applying B but before updating status could let a
+// rollback to A reuse A's old receipt while the gateway still runs B.
+func (i *instance) syncEgress(plan *render.Plan, podReady bool) (pending bool, err error) {
+	s := &i.w.Status
+	enabled := len(plan.Egress.VNIs) != 0
+	initial := i.p.GetAnnotations()[prefix+"initial-areas"]
+	previous := s.Egress.AppliedAreasRevision
+	if previous == "" && meta.FindStatusCondition(s.Conditions, "EgressReady") == nil {
+		previous = initial
+	}
+	if enabled && previous != "" && previous != i.areas {
+		s.Egress.AppliedAreasRevision = ""
+		condition(&s.Conditions, i.w.Generation, "EgressReady", false, "Pending", "waiting for applied configuration")
+		return true, nil
+	}
+	if err := i.network(plan); err != nil {
+		return false, err
+	}
+	if !enabled {
+		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
+		s.Egress = v1.EgressStatus{}
+		return false, nil
+	}
+	if !podReady && !retryEgress(s, i.areas, initial) {
+		return false, nil
+	}
+	if s.Egress.AppliedAreasRevision == i.areas && meta.IsStatusConditionTrue(s.Conditions, "EgressReady") {
+		return false, nil
+	}
+	return !i.applyEgress(plan), nil
+}
+
 func retryEgress(s *v1.WorkerStatus, revision, initial string) bool {
 	previous := s.Egress.AppliedAreasRevision
 	if previous == "" {
-		// Initial policy may have failed before the first Ready observation.
-		// The Pod records the original revision across controller restarts.
+		// A transient failure can change Pending to Unknown. Keep retrying
+		// until a receipt exists, including a rollback to the initial policy.
+		if meta.FindStatusCondition(s.Conditions, "EgressReady") != nil {
+			return true
+		}
 		previous = initial
 	}
 	return (previous != "" && previous != revision) || meta.IsStatusConditionFalse(s.Conditions, "EgressReady")

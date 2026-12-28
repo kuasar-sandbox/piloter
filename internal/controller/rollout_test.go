@@ -112,7 +112,7 @@ func TestRolloutOrder(t *testing.T) {
 		t.Helper()
 		r := newRollout()
 		for _, w := range items {
-			r.consider(w, version)
+			r.consider(w, version, 2)
 		}
 		if got := r.ordinal(); got != want {
 			t.Fatalf("target %s: selected %d instead of %d", version, got, want)
@@ -120,6 +120,17 @@ func TestRolloutOrder(t *testing.T) {
 	}
 	lo, hi := worker(0, "A", "A", true), worker(1, "A", "A", true)
 	selectWorker(1, "B", lo, hi)
+	shrinking := newRollout()
+	shrinking.consider(lo, "B", 1)
+	shrinking.consider(hi, "B", 1)
+	if shrinking.ordinal() != -1 {
+		t.Fatal("rollout raced with retirement")
+	}
+	single := newRollout()
+	single.consider(lo, "B", 1)
+	if single.ordinal() != 0 {
+		t.Fatal("rollout did not resume after retirement")
+	}
 	hi = worker(1, "B", "B", false) // authenticated but missing a backend
 	selectWorker(1, "B", lo, hi)
 	hi = worker(1, "B", "B", true)

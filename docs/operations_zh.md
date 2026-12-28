@@ -1,6 +1,6 @@
 # 在 Kubernetes 上运行独立 Worker
 
-按照 [安装步骤](../README.md) 加载两个镜像并安装。`pilot-system` 运行一个 `pilot-ctl operator` 和准入 Webhook。`research` 是样例工作命名空间，可用 `PILOT_NAMESPACE` 改名。每台 Worker 都有独立的 Conductor、Proxy、运行池、数据卷和凭据。工作负载只发往选定的 Worker。多副本不提供跨 Worker 调度、数据复制或自动迁移。
+按照 [安装步骤](../README.md) 加载两个镜像并安装。`pilot-system` 部署两个 `pilot-ctl operator` 副本，共同处理准入请求，由 Lease 选出的主副本协调 Worker。`research` 是样例工作命名空间，可用 `PILOT_NAMESPACE` 改名。每台 Worker 都有独立的 Conductor、Proxy、运行池、数据卷和凭据。工作负载只发往选定的 Worker。多副本不提供跨 Worker 调度、数据复制或自动迁移。
 
 ## 安装前检查
 
@@ -93,7 +93,16 @@ Prometheus 按 Pod 抓取 9090 端口的 `/metrics`。限制该端口仅供内�
 
 ## 维护、回退和卸载
 
-从 RC.1 升级前先[完成离线备份与恢复演练](recovery_zh.md)。新的固定路径可能改变生成配置的摘要，引起滚动替换。连续改版和回滚沿用当前正在替换的序号，等两个后端恢复后再推进下一台。
+### 从 RC.1 升级
+
+1. 安排维护窗口，先[完成离线备份与恢复演练](recovery_zh.md)，保留原站点文件、数据卷、密钥、绑定记录和镜像引用。核验新候选包，在所有可调度节点导入两个镜像。
+2. 在新安装目录执行 `. ./config/images.env` 和 `export PILOT_IMAGE WORKER_IMAGE`，沿用原 `PILOT_NAMESPACE`，执行 `HELPER_IMAGE="$PILOT_IMAGE" config/install.sh` 以同步升级 Pod 内的辅助程序。省略 `HELPER_IMAGE` 时安装器会保留旧版本。
+3. 把每个现有 WorkerSet 的 `spec.image` 改为新包的 `WORKER_IMAGE` 值。如果模板已指定 worker 容器镜像，在同一次编辑中同步更新。只更新 Operator 会保留旧 Worker 镜像摘要，即使 Pod 已被替换，仍可能运行缺少 CRI 启动与出站恢复修复的 RC.1 镜像。
+4. 确认 WorkerSet 已观察到新一代规格，当前修订与目标修订一致，所有 Worker 均为 `Available`。逐台核对 Pod 中 `worker` 和 `pilot-install` 的镜像摘要与新包一致。启用本地出站时，还要核对 `EgressReady`、已生效的 Area 修订并实测流量。
+
+### 日常维护
+
+新的固定路径可能改变生成配置的摘要，引起滚动替换。连续改版和回滚沿用当前正在替换的序号，等两个后端恢复后再推进下一台。
 
 1. 仅停一台时在 Worker 上添加 `pilot.kuasar-sandbox.io/maintenance=true`。Worker 的 `spec.desiredState` 反映意图。等待 `Ready` 的 reason 变为 `Maintenance` 并确认旧 Pod 已消失。`Draining` 时用 `node-ctl maintenance status` 检查剩余沙箱、构建和写入，按业务要求完成或取消任务。
 2. 在本次 containerd 测试中，systemd 收到 SIGRTMIN+3 后容器退出码为 130，停机期间 Pod 可能短暂显示 Error。对照维护、排空、封闭和容器终态判断异常，单凭退出码无法证明安全。
