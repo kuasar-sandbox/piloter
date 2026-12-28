@@ -58,14 +58,26 @@ func (g *group) selectOrdinal(ords []int32, all map[int32]*v1.Worker, n int32) i
 	for _, k := range ords {
 		w := all[k]
 		if w.Annotations[maintenance] == "true" && w.Spec.DesiredState != "Maintenance" {
+			// Do not reserve a disruption that is itself waiting for an
+			// unverified scale-out peer which may need a corrected revision.
+			if int32(len(all)) < n && k != int32(len(all))-1 {
+				if last := all[int32(len(all))-1]; last == nil || !available(last) || last.Status.CurrentRevision == "" {
+					continue
+				}
+			}
 			return k
 		}
 	}
-	if g.configErr != nil || int32(len(all)) < n {
+	if g.configErr != nil {
 		return -1
 	}
 	for _, k := range ords {
 		w := all[k]
+		// During serial growth the last new member can be stuck on a
+		// broken template. Let it adopt a correction before growing further.
+		if int32(len(all)) < n && (k != int32(len(all))-1 || w.Status.CurrentRevision != "") {
+			continue
+		}
 		if w.Spec.DesiredState == "Running" && (w.Spec.RevisionName != g.version || meta.IsStatusConditionTrue(w.Status.Conditions, "CredentialsExpiring") || w.Annotations[renewPodUID] != "") {
 			return k
 		}

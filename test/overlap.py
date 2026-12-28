@@ -65,6 +65,15 @@ def main():
         rt.converged(1)
         scale(3)
         high, _ = it.pending(1)
+        # A bad new template must be correctable even while the next
+        # ordinal is withheld. Exercise both directions before first grant.
+        for cpu in (7, 8):
+            old_uid = it.uid(high)
+            roll.update(cpu)
+            high = it.wait("correct pending member", lambda: (p if
+                (p := it.get(it.PODS + "/lab-1")) and it.uid(p) != old_uid and
+                p["spec"]["containers"][0]["resources"]["limits"]["cpu"] == str(cpu) else None))
+            assert not it.get(it.WORKERS + "/lab-2")
         roll.provision(group, 1)
         calls, finish = roll.start(stack, high, 226)
         roll.endpoint(high, it.BACKEND_IP, "api")

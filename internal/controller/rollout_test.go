@@ -120,6 +120,15 @@ func TestRolloutOrder(t *testing.T) {
 		}
 	}
 	check(2, 1)
+	// Withhold another scale-out member. While the last member is
+	// unverified it must be able to take a correction before a pending
+	// maintenance request consumes the operation slot.
+	lo.Annotations = map[string]string{maintenance: "true"}
+	hi.Status.CurrentRevision = ""
+	check(3, 1)
+	hi.Status.CurrentRevision = "A"
+	check(3, 0)
+	lo.Annotations = nil
 	check(1, 1)
 	check(0, 1)
 	hi.Spec.RevisionName, hi.Status.CurrentRevision = "B", "B"

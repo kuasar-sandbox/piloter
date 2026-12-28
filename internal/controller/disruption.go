@@ -38,6 +38,11 @@ func (i *instance) beforeDrain() error {
 			return fmt.Errorf("scale target changed")
 		}
 		n = i.w.Spec.Ordinal + 1
+	} else if op != nil && int32(len(items)) < n && i.set.Status.Replicas == int32(len(items)) &&
+		(op.Maintenance || i.w.Status.CurrentRevision == "" && i.w.Spec.Ordinal == int32(len(items))-1) {
+		// During serial growth maintenance and corrections must verify
+		// the contiguous population that actually exists.
+		n = int32(len(items))
 	}
 	if len(items) != int(n) {
 		return fmt.Errorf("waiting for scaling to finish")
