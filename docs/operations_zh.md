@@ -12,13 +12,15 @@
 
 ## 规格和站点配置
 
-`spec.image` 与 `spec.template.spec.containers[name=worker].image` 可省略。优先用摘要，标签由 operator 匿名查询并记录摘要，私有镜像应指定摘要并配置 Pod 拉取凭据。安装包将 Worker 和 Operator 绑定到 `config/images.env` 的摘要，内网仓库可使用同一摘要。额外验证过的 Worker 完整镜像引用可通过 `COMPATIBLE_WORKER_IMAGES` 传入安装脚本，多项用逗号分隔。安装程序保留上一版镜像摘要供回退。修改安装默认镜像不会滚动既有 WorkerSet。资源按 requests、limits 和资源名称逐项合并，同一字段的不同显式值报错。模板省略时自动生成系统容器、探针、最小读 Pod 权限、临时目录、运行配置及数据卷。
+`spec.image` 与 `spec.template.spec.containers[name=worker].image` 可省略。优先用摘要，标签由 operator 匿名查询并记录摘要，私有镜像应指定摘要并配置 Pod 拉取凭据。安装包将 Worker 和 Operator 绑定到 `config/images.env` 的摘要，内网仓库可使用同一摘要。额外验证过的 Worker 完整镜像引用可通过 `COMPATIBLE_WORKER_IMAGES` 传入安装脚本，多项用逗号分隔。安装程序保留上一版 Worker 的兼容摘要。兼容列表只认可启动和维护协议，镜像摘要变化仍要换空卷。修改安装默认镜像不会滚动既有 WorkerSet。资源按 requests、limits 和资源名称逐项合并，同一字段的不同显式值报错。模板省略时自动生成系统容器、探针、最小读 Pod 权限、临时目录、运行配置及数据卷。
 
-仅给出限额时请求值取相同值。默认每台 8 核、24 GiB，保留 1 核和 4 GiB。示例每台请求 4 核、8 GiB，默认沙箱预算为 3 核、4 GiB。可以在 Deployment 上设置 `--reserve-cpu`、`--reserve-memory`。额外开启 Egress 或 Builder 前测量系统服务、VPP、构建和缓存的峰值并增大预算与预留。站点自定义资源池不能超过净预算。修改预算和管理辅助镜像会引起有序替换。
+仅给出限额时请求值取相同值。默认每台 8 核、24 GiB，保留 1 核和 4 GiB。示例每台请求 4 核、8 GiB，默认沙箱预算为 3 核、4 GiB。可以在 Deployment 上设置 `--reserve-cpu`、`--reserve-memory`。额外开启 Egress 或 Builder 前测量系统服务、VPP、构建和缓存的峰值并增大预算与预留。站点自定义资源池不能超过净预算。每组首次成功发布会冻结安装默认值。仅修改 Deployment 默认配置不会改写已有修订。
 
-`pilot-site` ConfigMap 提供非敏感输入。每组可用 `spec.configMapRef.name` 替换，另用 `spec.secretRef.name` 选择标有 `pilot.kuasar-sandbox.io/site=true` 的同命名空间 Secret。显式选择的文件优先于安装默认值。同一优先级的文件名不能重复。支持 `manifest.yaml`、`conductor.yaml`、`proxy.yaml`、`vswitch.yaml` 和 `telemetry.yaml`。含密钥的文件仅放入 Secret。不要在 WorkerSet 模板中明文填入凭据。必需的 `manifest.yaml` 可放在任一来源。站点内容改变时重新生成修订，最高序号先替换。ControllerRevision 保留 Pod 模板和配置摘要，站点文件需要单独备份。
+`pilot-site` ConfigMap 提供非敏感输入。每组可用 `spec.configMapRef.name` 替换，另用 `spec.secretRef.name` 选择标有 `pilot.kuasar-sandbox.io/site=true` 的同命名空间 Secret。显式选择的文件优先于安装默认值。同一优先级的文件名不能重复。支持 `manifest.yaml`、`conductor.yaml`、`proxy.yaml`、`vswitch.yaml` 和 `telemetry.yaml`。含密钥的文件仅放入 Secret。不要在 WorkerSet 模板中明文填入凭据。必需的 `manifest.yaml` 可放在任一来源。站点内容改变时重新生成修订，最高序号先替换。ControllerRevision 保存镜像和行为摘要，引用不可变 Secret 中的模板、默认值和站点文件。请单独备份原始输入。
 
-数据库固定为 `/var/lib/node-infra/sandbox/node-ctl.db`，管理套接字固定为 `/run/sandbox/node-ctl.socket`。禁止站点改写数据库身份、独立模式或密钥。模板字段拼写及各序号展开结果由准入校验。替换前再由 API Server 对候选 Pod、Service 和 HTTPRoute 做 dry-run。临时名称的 dry-run 可能占用配额校验中的一个额外 Pod 名额。配额刚好用满时先调整可用余量。镜像拉取、调度和挂载仍需在目标节点验证。
+自定义 Pod 模板内的辅助容器、初始化容器以及镜像卷须指定镜像摘要。通过环境变量或卷引用的 ConfigMap 和 Secret 必须存在、设为不可变并保留原 UID。修改内容时新建对象并更新引用。附加持久卷和无法固定版本的投射源会被拒绝。站点文件由控制器按修订保存快照，允许更新输入源。
+
+数据库固定为 `/var/lib/node-infra/sandbox/node-ctl.db`，管理套接字固定为 `/run/sandbox/node-ctl.socket`。禁止站点改写数据库身份、独立模式或密钥。模板字段拼写及各序号展开结果由准入校验。派发前先评估全组受影响的序号，对候选 Pod、运行时 Secret、Service、HTTPRoute 和所需新卷执行 API Server dry-run。临时名称的 dry-run 可能占用配额校验中的一个额外 Pod 名额。配额刚好用满时先调整可用余量。镜像拉取、调度和挂载仍需在目标节点验证。
 
 ## 业务验证
 
@@ -53,7 +55,7 @@ kubectl -n research cp -c worker "$BUNDLE" "lab-0:$dest/$(basename "$BUNDLE")"
 
 ## 路由与出站
 
-默认每台生成两个无头 Service，分别指向 3000 和 3001。若需要 API 端口转换，可在新建时使用下面的模板。省略 clusterIP 后自动选择虚拟 IP。无头与普通 Service 互换时逐台维护，待旧 Pod 退出后移除维护标记，控制器将重建相应 Service。
+默认每台生成两个无头 Service，分别指向 3000 和 3001。若需要 API 端口转换，可在新建时使用下面的模板。省略 clusterIP 后自动选择虚拟 IP。无头与普通 Service 互换时，控制器逐台排空、替换 Pod，并重建相应 Service。
 
 ```yaml
 spec:
@@ -91,21 +93,87 @@ Prometheus 按 Pod 抓取 9090 端口的 `/metrics`。限制该端口仅供内�
 | Draining、SealBlocked 或 CredentialsExpiring | 核对在途沙箱、构建和导出，安排有界维护窗口 |
 | RecoveryBlocked | 先隔离旧写入者并核实原始执行和卷身份，禁止直接清除保护字段 |
 
-## 维护、回退和卸载
+## 更新与维护
 
-### 从 RC.1 升级
+每个稳定 Worker 完整执行一份不可变修订。WorkerSet 负责全组预检和逐台派发，Worker 负责资源差异、动作和回执。查看组的 `status.activeWorker` 及该 Worker 的 `status.update`，核对源修订、目标、原 Pod UID、数据代次、资源动作、操作 ID 和阶段。出现阻塞时先修复当前实例。单台部署重建时需要停机窗口。
 
-1. 安排维护窗口，先[完成离线备份与恢复演练](recovery_zh.md)，保留原站点文件、数据卷、密钥、绑定记录和镜像引用。核验新候选包，在所有可调度节点导入两个镜像。
-2. 在新安装目录执行 `. ./config/images.env` 和 `export PILOT_IMAGE WORKER_IMAGE`，沿用原 `PILOT_NAMESPACE`，执行 `HELPER_IMAGE="$PILOT_IMAGE" config/install.sh` 以同步升级 Pod 内的辅助程序。省略 `HELPER_IMAGE` 时安装器会保留旧版本。
-3. 把每个现有 WorkerSet 的 `spec.image` 改为新包的 `WORKER_IMAGE` 值。如果模板已指定 worker 容器镜像，在同一次编辑中同步更新。只更新 Operator 会保留旧 Worker 镜像摘要，即使 Pod 已被替换，仍可能运行缺少 CRI 启动与出站恢复修复的 RC.1 镜像。
-4. 确认 WorkerSet 已观察到新一代规格，当前修订与目标修订一致，所有 Worker 均为 `Available`。逐台核对 Pod 中 `worker` 和 `pilot-install` 的镜像摘要与新包一致。启用本地出站时，还要核对 `EgressReady`、已生效的 Area 修订并实测流量。
+| 变更 | 处理 |
+| --- | --- |
+| 已开启的出站策略、支持在线修改的入口元数据 | 产生新修订，保留 Pod，核实加载或写入结果 |
+| 资源、原生启动配置、调度约束、入口规格、启停本地出站 | 普通排空，同镜像原代重建 Pod |
+| 管理凭据到期前 30 日内续期 | 普通排空，保留修订及数据代次，换 Pod 和管理凭据 |
+| Worker 镜像摘要或卷模板变化 | 逐台人工退役，新建空卷、数据库密钥和绑定，人工验收初始化 |
+| 缩容 | 从最高序号逐台人工退役，保留原代数据，重新扩容使用新 Worker 和空卷 |
 
-### 日常维护
+### 普通排空
 
-新的固定路径可能改变生成配置的摘要，引起滚动替换。连续改版和回滚沿用当前正在替换的序号，等两个后端恢复后再推进下一台。
+存量 Worker 的旧版 Helper 与当前摘要不同时，首次接管将等待手动排空，完成同版受控换 Pod 后才确认新修订。旧配置或绑定无法核实时须先人工恢复。
 
-1. 仅停一台时在 Worker 上添加 `pilot.kuasar-sandbox.io/maintenance=true`。Worker 的 `spec.desiredState` 反映意图。等待 `Ready` 的 reason 变为 `Maintenance` 并确认旧 Pod 已消失。`Draining` 时用 `node-ctl maintenance status` 检查剩余沙箱、构建和写入，按业务要求完成或取消任务。
-2. 在本次 containerd 测试中，systemd 收到 SIGRTMIN+3 后容器退出码为 130，停机期间 Pod 可能短暂显示 Error。对照维护、排空、封闭和容器终态判断异常，单凭退出码无法证明安全。
-3. `RecoveryBlocked` 时核实原节点、Pod、容器终态及存储绑定。故障节点必须先隔离并确认旧进程和写入停止。保留 UID、退出状态及卷的证据。身份无法确认时保持停机。新身份按制品重新部署，禁止将原卷直接交给同名新组。不要手工移除 finalizer 或并行挂接原卷。
-4. 变更前保存旧版本配置、摘要及数据备份。重新执行安装脚本时默认保留原 helper。升级 helper 要显式设置 `HELPER_IMAGE`。回滚时恢复兼容的站点输入和 `spec.image` 摘要，确认上一台 Ready 后继续。只升级 operator 可使用 `kubectl -n pilot-system rollout undo deployment/pilot-operator`，前提是两个版本兼容现有 CRD 与管理协议。
-5. 卸载先缩容至零，确认 Worker 退役，再删除 WorkerSet。保留或备份每个旧序号的 `data-` PVC、`key-` Secret、`bound-` ConfigMap 和站点输入。它们按组 UID 关联。同名新建不会自动接管旧卷。最后移除准入、Deployment 和 RBAC，仅在全部命名空间都不再使用时移除 CRD。不要直接删除保存持久数据的命名空间。
+普通排空关闭新业务准入，等待在途沙箱、构建和写入结束。暂停沙箱及其他本地状态可留在原代。默认 `spec.updateStrategy.drainPolicy` 为 `Automatic`。设为 `Manual` 时，在 `WaitingForDrain` 阶段执行下一节的 `drain` 命令即可。控制器随后封闭写入、停机并核验退出。
+
+临时停机请使用维护。等到 Ready 条件的原因为 `Maintenance` 且原执行已退出、存储已释放，再进行[离线备份与演练](recovery_zh.md)。
+
+```sh
+kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance=true
+kubectl -n research get worker/lab-0 -o yaml
+```
+
+关闭全部离线挂载后，移除标记即可在原代恢复。
+
+```sh
+kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance-
+```
+
+### 完整排空与退役
+
+退役意味着永久解除旧代的业务归属。普通排空策略不能授权退役。准备独立归档、业务转移和新节点初始化所需材料，明确哪些本地对象可放弃。停止旧执行前检查空间余量，升级期间原卷与新卷并存。
+
+1. 单独提交缩容或配置变更。使用与 Operator 版本匹配的 `pilot-ctl`，核对集群上下文、目标和当前操作。每台 Worker 都要重新读取身份和操作 ID。
+
+   ```sh
+   worker=$(kubectl -n research get workerset lab -o jsonpath='{.status.activeWorker}')
+   kubectl -n research get worker "$worker" -o yaml
+   op=$(kubectl -n research get worker "$worker" -o jsonpath='{.status.update.operationID}')
+   ```
+
+2. 在 `WaitingForRetirement` 阶段由人工发起排空。等待 `Drained`，核实暂停及可恢复沙箱、检查点、Workspace、待领取结果和本地制品的去向。先完成导出、交付和独立读取验证。排空超时不会强杀业务。
+
+   ```sh
+   pilot-ctl worker drain "$worker" -n research --operation "$op"
+   ```
+
+3. 请求退役。CLI 在 `Drained` 阶段先请求封闭写入，也可单独运行 `pilot-ctl worker seal`。进入 `Sealed` 后，核对执行身份、数据代次和操作目标，确认全部业务处置完成才输入操作 ID。已维护停机且仍保留同代封闭与退出证据的 Worker 可直接进入确认。封闭只证明满足原生停机条件，业务遗留状态由人工确认。
+
+   ```sh
+   pilot-ctl worker retire "$worker" -n research --operation "$op"
+   ```
+
+4. 控制器摘流并等待旧后端撤出，核实原节点、容器终态、卷消费者和挂接。纯缩容在写入独立退役记录后删除 Worker。跨代替换在新 Pod **第一次获得启动许可**时提交。控制器保留旧 PVC、密钥、绑定和独立记录。
+5. 替换实例进入 `WaitingForBootstrap` 时，用独立来源注册凭据并准备模板。可按[快速开始](quickstart_zh.md)通过 Pod 直连验证命令、文件和沙箱生命周期。服务入口尚未发布，仍需限制对 Pod 的直接访问。验收成功后方可执行下列确认，再检查 API、Proxy 实际后端和已配置的路由、出站策略。
+
+   ```sh
+   pilot-ctl worker bootstrap "$worker" -n research --operation "$op"
+   ```
+
+## 升级、回退和卸载
+
+### 存量集群接管
+
+1. 暂停变更，在旧控制器上完成或撤销在途操作。已进入删除状态的组须在原控制器上完成清理，安装脚本发现这类组时会在修改 CRD 前退出。如果发现异常的非空删除，停止切换，保留保护字段和原始凭据，核对旧版执行与业务归属后再处置。新控制器无法补签旧操作的业务确认。已缩零且需要保留业务的旧组先按原流程恢复并备份。记录站点配置、镜像摘要、密钥、卷、原绑定以及 Pod 和节点身份。
+2. 在所有可调度节点导入匹配的双镜像。沿用原 `PILOT_NAMESPACE`，在新安装目录执行 `. ./config/images.env`、`export PILOT_IMAGE WORKER_IMAGE` 和 `config/install.sh`。辅助程序默认使用当前 Operator 镜像，镜像仓库变更也必须保持相同摘要。核对 CRD、Deployment 和准入规则已生效后再开放变更。
+3. 存量原卷经原修订、Pod、镜像和卷身份核验后登记为 `legacy`，保留原名称和不可变绑定。无法核实的历史卷须人工调查。新代次生效后禁止直接降级到仅按序号找卷的旧控制器。
+4. 显式修改已有组的 `spec.image`，若模板也指定 Worker 镜像则一并修改。按上节逐台退役和验收。检查实际运行镜像、组的 `observedGeneration`、当前与目标修订及可用副本，再验证业务流量。
+
+### 失败与回退
+
+- 恢复原配置和镜像摘要来请求回退。新代尚未获得许可时，只有原子取消成功且候选卷已释放，才能恢复原修订与原卷。已经发放许可后，即使 B 从未 Ready、`currentRevision` 仍是 A，也要先修复 B 的管理能力。回到 A 必须人工退役 B，使用第三份全新数据空间。
+- `RecoveryBlocked` 时保存并核实原节点、Pod、容器终态和卷身份。故障节点必须先隔离并确认旧进程和写入停止。证据不足时保持停机，禁止手工移除 finalizer 或并行挂接旧卷。
+- 缩容目标只表示期望值。某台尚未确认退役时，可将副本数改回当前实际值来撤销未完成步骤。已经退役的序号再次扩容会分配新 UID 和新卷。
+
+### 卸载和回收
+
+先单独执行 `kubectl -n research scale workerset/lab --replicas=0`，逐台完成人工退役。检查组已观察到当前规格、实际副本为零、无在途操作和运行子资源。归档站点文件、修订、密钥和卷身份后再删除空组。非空组直接删除会被拒绝。空组也禁止使用 Orphan 传播策略。删除开始后规格被冻结，待其他控制器释放各自的 finalizer 后才能同名重建。
+
+`status.dataClaimName` 指向 `data-<组 UID>-<序号>-<代次>`，对应 `key-` Secret、`bound-` 不可变绑定及 `-history`、`-retired` 回执。首次启动须使用空目录，后续仅允许同代已授权的写入者。禁止跨版本复制数据库、检查点或缓存。保留卷仍需单独备份。回收由存储管理员另行核准，复核退役记录、无引用、无挂接及 PV 的实际回收策略。控制器不删除 PV。
+
+全部组删除后再卸载准入、Deployment 和 RBAC，仅在所有命名空间都不再使用时移除 CRD。删除命名空间会销毁其中保留的对象。

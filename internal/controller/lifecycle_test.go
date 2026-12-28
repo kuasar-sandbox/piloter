@@ -260,14 +260,12 @@ func TestRetryEgressWhileUnready(t *testing.T) {
 }
 
 func TestRetirementWaitsForDetachedVolumeAndRetainsClaim(t *testing.T) {
-	i, c := lifecycleFixture(t)
+	i := releasedGeneration(t)
+	c := i.Client
 	i.w.Spec.DesiredState = "Retired"
 	s := &i.w.Status
-	s.StoppedPodUID = s.AuthorizedPodUID
-	if err := i.remove(pods, i.p); err != nil {
-		t.Fatal(err)
-	}
-	retainedVolume(t, i)
+	s.Update.Shrink = true
+	s.Update.SourcePodUID = s.AuthorizedPodUID
 	at := gvr("storage.k8s.io", "v1", "volumeattachments")
 	attachment := newObject("VolumeAttachment", "attached", at)
 	attachment.Object["spec"] = map[string]any{"source": map[string]any{"persistentVolumeName": "volume"}}

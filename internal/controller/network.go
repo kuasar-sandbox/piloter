@@ -16,6 +16,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	m "k8s.io/apimachinery/pkg/apis/meta/v1"
 	u "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -288,26 +289,24 @@ func (i *instance) ingress(p *render.Plan) error {
 	for _, x := range p.Routes {
 		desired[x.GetName()] = true
 	}
-	for _, role := range []string{"proxy", "api"} {
-		name := i.w.Name + "-" + role
-		if desired[name] {
-			continue
-		}
-		for j := range all.Items {
-			old := &all.Items[j]
-			if old.GetName() == name && old.GetNamespace() == i.Namespace && m.IsControlledBy(old, i.x) {
-				if err = i.remove(routes, old); err != nil {
-					return err
-				}
-			}
-		}
-	}
 	for _, x := range p.Routes {
 		for j := range all.Items {
 			y := &all.Items[j]
 			if !m.IsControlledBy(y, i.x) && conflict(x, y) {
-				// Withdraw both halves, wildcard first, if a conflicting
-				// route appears after this Worker was already published.
+				// A candidate-only conflict must never withdraw the old
+				// working pair. A conflict with live traffic still requires
+				// both halves to be withdrawn, wildcard first.
+				liveConflict := false
+				for k := range all.Items {
+					live := &all.Items[k]
+					if m.IsControlledBy(live, i.x) && conflict(live, y) {
+						liveConflict = true
+						break
+					}
+				}
+				if !liveConflict {
+					return fmt.Errorf("candidate host already claimed by %s/%s", y.GetNamespace(), y.GetName())
+				}
 				for _, role := range []string{"proxy", "api"} {
 					old, err := i.get(routes, i.w.Name+"-"+role)
 					if err != nil {
@@ -320,6 +319,20 @@ func (i *instance) ingress(p *render.Plan) error {
 					}
 				}
 				return fmt.Errorf("host already claimed by %s/%s", y.GetNamespace(), y.GetName())
+			}
+		}
+	}
+	for _, role := range []string{"proxy", "api"} {
+		name := i.w.Name + "-" + role
+		if desired[name] {
+			continue
+		}
+		for j := range all.Items {
+			old := &all.Items[j]
+			if old.GetName() == name && old.GetNamespace() == i.Namespace && m.IsControlledBy(old, i.x) {
+				if err = i.remove(routes, old); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -345,6 +358,14 @@ func (i *instance) ingress(p *render.Plan) error {
 // Ready is the local health signal. A replacement only releases the rollout
 // slot once both Services have a ready EndpointSlice for this exact Pod.
 func (i *instance) checkAvailability() {
+	s := &i.w.Status
+	if s.API.RouteName != "" || s.Proxy.RouteName != "" {
+		gateway := meta.FindStatusCondition(s.Conditions, "GatewayReady")
+		if gateway == nil || gateway.Status != m.ConditionTrue || gateway.ObservedGeneration != i.w.Generation {
+			condition(&s.Conditions, i.w.Generation, "Available", false, "WaitingForRoutes", "waiting for Gateway acceptance and verified backends")
+			return
+		}
+	}
 	for _, role := range []string{"api", "proxy"} {
 		if err := i.checkBackend(i.w.Name + "-" + role); err != nil {
 			condition(&i.w.Status.Conditions, i.w.Generation, "Available", false, "WaitingForBackend", err.Error())
@@ -412,6 +433,130 @@ func (i *instance) checkBackend(service string) error {
 	}
 	if !found {
 		return fmt.Errorf("waiting for %s endpoint", service)
+	}
+	return nil
+}
+
+// Validate before the first Service write or drain. Existing accepted parents
+// provide stronger evidence than a Gateway lookup. For a new parent, dry-run
+// of HTTPRoute alone cannot distinguish a working Gateway from a typo.
+func (i *instance) checkIngress(p *render.Plan) error {
+	if len(p.Routes) == 0 {
+		return nil
+	}
+	all, err := i.Client.Resource(routes).List(i.ctx, m.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for _, route := range p.Routes {
+		var active *obj
+		for n := range all.Items {
+			other := &all.Items[n]
+			if m.IsControlledBy(other, i.x) {
+				if other.GetName() == route.GetName() {
+					active = other
+				}
+				continue
+			}
+			if conflict(route, other) {
+				return fmt.Errorf("candidate host already claimed by %s/%s", other.GetNamespace(), other.GetName())
+			}
+		}
+		for _, parent := range objects(route.Object, "spec", "parentRefs") {
+			if acceptedParent(active, route, parent) {
+				continue
+			}
+			if err = i.checkGateway(route, parent); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func acceptedParent(old, next *obj, parent map[string]any) bool {
+	if old == nil || old.GetDeletionTimestamp() != nil || !resolved(old) {
+		return false
+	}
+	hosts, _, _ := u.NestedStringSlice(old.Object, "spec", "hostnames")
+	want, _, _ := u.NestedStringSlice(next.Object, "spec", "hostnames")
+	if !slices.Equal(hosts, want) {
+		return false
+	}
+	for _, p := range objects(old.Object, "spec", "parentRefs") {
+		if gateway(p, old.GetNamespace()) == gateway(parent, next.GetNamespace()) && p["sectionName"] == parent["sectionName"] && p["port"] == parent["port"] {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *instance) checkGateway(route *obj, parent map[string]any) error {
+	id := gateway(parent, route.GetNamespace())
+	ns, name, _ := strings.Cut(id, "/")
+	gateways := gvr("gateway.networking.k8s.io", "v1", "gateways")
+	gw, err := i.Client.Resource(gateways).Namespace(ns).Get(i.ctx, name, m.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("verify Gateway %s: %w", id, err)
+	}
+	programmed := false
+	for _, c := range objects(gw.Object, "status", "conditions") {
+		if c["type"] == "Programmed" && c["status"] == "True" && c["observedGeneration"] == gw.GetGeneration() {
+			programmed = true
+		}
+	}
+	if !programmed || gw.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("Gateway %s not programmed", id)
+	}
+	hosts, _, _ := u.NestedStringSlice(route.Object, "spec", "hostnames")
+	for _, h := range hosts {
+		matched := false
+		for _, listener := range objects(gw.Object, "spec", "listeners") {
+			if parent["sectionName"] != nil && parent["sectionName"] != listener["name"] ||
+				parent["port"] != nil && parent["port"] != listener["port"] ||
+				listener["protocol"] != "HTTP" && listener["protocol"] != "HTTPS" {
+				continue
+			}
+			from, _, _ := u.NestedString(listener, "allowedRoutes", "namespaces", "from")
+			if from == "Selector" {
+				raw, _, _ := u.NestedMap(listener, "allowedRoutes", "namespaces", "selector")
+				encoded, err := json.Marshal(raw)
+				if err != nil || raw == nil {
+					continue
+				}
+				var selector m.LabelSelector
+				if err = json.Unmarshal(encoded, &selector); err != nil {
+					continue
+				}
+				sel, err := m.LabelSelectorAsSelector(&selector)
+				if err != nil {
+					continue
+				}
+				namespace, err := i.Client.Resource(core("namespaces")).Get(i.ctx, route.GetNamespace(), m.GetOptions{})
+				if err != nil {
+					return fmt.Errorf("verify Gateway namespace selector: %w", err)
+				}
+				if !sel.Matches(labels.Set(namespace.GetLabels())) {
+					continue
+				}
+			} else if from != "All" && ns != route.GetNamespace() {
+				continue
+			}
+			kinds := objects(listener, "allowedRoutes", "kinds")
+			if len(kinds) != 0 && !slices.ContainsFunc(kinds, func(k map[string]any) bool {
+				return k["kind"] == "HTTPRoute" && (k["group"] == nil || k["group"] == routes.Group)
+			}) {
+				continue
+			}
+			host, _ := listener["hostname"].(string)
+			if host == "" || host == h || strings.HasPrefix(host, "*.") && strings.HasSuffix(h, host[1:]) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("no verified listener on Gateway %s for %s", id, h)
+		}
 	}
 	return nil
 }

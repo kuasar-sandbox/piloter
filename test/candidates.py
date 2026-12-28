@@ -60,7 +60,12 @@ def hold_serving_worker(pod, calls):
     revision = api.get(worker)["spec"]["revisionName"]
     configmaps = api.CORE + "/configmaps"
     binding = "bound-" + api.uid(api.get(group)) + "-"
-    api.request("DELETE", configmaps + "/" + binding + "0", expect=(403,))
+    generation = api.get(worker)["status"]["activeDataGeneration"]
+    marker = configmaps + "/" + binding + "0-" + generation
+    assert api.get(marker)["data"]["generation"] == generation
+    api.request("DELETE", marker, expect=(403,))
+    pins = api.get(group)["metadata"]["annotations"]
+    image_pin = pins[api.PREFIX + "image-pin"]
     api.request("POST", configmaps, {"metadata": {"name": binding + "1"}}, (403,))
 
     def state(reason, message=""):
@@ -72,10 +77,18 @@ def hold_serving_worker(pod, calls):
     def unchanged():
         assert api.uid(api.get(api.BOUND)) == api.uid(pod)
         assert api.get(worker)["spec"]["revisionName"] == revision
+        assert api.get(worker)["status"]["currentRevision"] == revision
+        assert api.get(group)["metadata"]["annotations"][api.PREFIX + "image-pin"] == image_pin
+        assert api.get(marker)["data"]["generation"] == generation
         assert "/drain" not in calls
         api.selectors(api.uid(pod))
 
     site = configmaps + "/lab-site"
+    api.patch(group, {"spec": {"volumeClaimTemplate": {"spec": {"storageClassName": "missing-test"}}}})
+    api.wait("missing storage class", lambda: state("Blocked", "StorageClass"))
+    unchanged()
+    api.patch(group, {"spec": {"volumeClaimTemplate": {"spec": {"storageClassName": "test"}}}})
+    api.wait("restore storage class", lambda: state("Available"))
     unknown = "example.invalid/node-infra@sha256:" + "2" * 64
     api.patch(group, {"spec": {"image": unknown}})
     api.wait("unapproved digest", lambda: state("InvalidSpec", "compatibility"))
@@ -93,9 +106,24 @@ def hold_serving_worker(pod, calls):
         api.patch(site, {"data": {name: None}})
         api.wait("recover site " + key, lambda: state("Available"))
 
+    # A site that fits in its own ConfigMap can exceed the Secret limit
+    # when the controller adds the per-Worker credentials and override.
+    original = api.get(site)["data"]["manifest.yaml"]
+    api.patch(site, {"data": {"manifest.yaml": "key: " + "x" * (1024 * 1024 - 100)}})
+    api.wait("assembled runtime Secret dry-run", lambda: state("Blocked", "runtime Secret dry-run"))
+    unchanged()
+    api.patch(site, {"data": {"manifest.yaml": original}})
+    api.wait("restore small site", lambda: state("Available"))
+
+    api.patch(group, {"spec": {"template": {"spec": {"nodeSelector": {"example.com/kvm": "missing"}}}}})
+    api.wait("impossible placement", lambda: state("Blocked", "no schedulable Node"))
+    unchanged()
+    api.patch(group, {"spec": {"template": {"spec": {"nodeSelector": {"example.com/kvm": "yes"}}}}})
+    api.wait("recover placement", lambda: state("Available"))
+
     # These use legal fields with invalid combinations. The native API, not
     # Pilot's local decoder, must reject them before a revision is dispatched.
-    invalid = {"template": {"spec": {"containers": [{"name": "extra", "image": "extra:v1",
+    invalid = {"template": {"spec": {"containers": [{"name": "extra", "image": "example.invalid/extra" + api.DIGEST,
                "livenessProbe": {"tcpSocket": {"port": 8081}, "httpGet": {"port": 8081}}}]}}}
     api.patch(group, {"spec": invalid})
     api.wait("native Pod dry-run", lambda: state("Blocked", "Pod dry-run"))
@@ -111,12 +139,38 @@ def hold_serving_worker(pod, calls):
                 {"path": {"type": "Invalid", "value": "/"}}]}]}}}}})
         api.wait("native HTTPRoute dry-run", lambda: state("Blocked", "HTTPRoute bound-0-api dry-run"))
         unchanged()
+        # A valid port change combined with a bad *other* endpoint must
+        # not partially modify either live Service or route.
+        api.patch(group, {"spec": {
+            "api": {"httpRouteTemplate": {"spec": {"rules": None}},
+                    "serviceTemplate": {"spec": {"ports": [
+                        {"name": "api", "port": 8181, "targetPort": 3000}]}}},
+            "proxy": {"serviceTemplate": {"spec": {"sessionAffinity": "Broken"}}}}})
+        api.wait("preflight both endpoints", lambda: state("Blocked", "Service bound-0-proxy dry-run"))
+        assert api.get(api.SERVICES + "/bound-0-api")["spec"]["ports"][0]["port"] == 8080
+        assert api.get(api.ROUTES + "/bound-0-api")["spec"]["rules"][0]["backendRefs"][0]["port"] == 8080
+        unchanged()
+        api.patch(group, {"spec": {
+            "api": {"serviceTemplate": {"spec": {"ports": [
+                        {"name": "api", "port": 8080, "targetPort": 3000}]}},
+                    "httpRouteTemplate": {"spec": {"parentRefs": [{"name": "missing"}]}}},
+            "proxy": {"serviceTemplate": {"spec": {"sessionAffinity": None}}}}})
+        api.wait("unverified Gateway", lambda: state("Blocked", "Gateway research/missing"))
+        assert api.get(api.ROUTES + "/bound-0-proxy")
+        assert api.get(api.ROUTES + "/bound-0-api")["spec"]["parentRefs"][0]["name"] == "pilot"
+        unchanged()
+
     api.patch(group, {"spec": {"resources": {"requests": None},
         "api": {"serviceTemplate": {"spec": {"sessionAffinity": None}},
-                "httpRouteTemplate": {"spec": {"rules": None}} if api.GATEWAY_CRD else None}}})
+                "httpRouteTemplate": {"spec": {"rules": None, "parentRefs": [
+                    {"name": "pilot", "namespace": "pilot-system", "sectionName": "https"}]}}
+                if api.GATEWAY_CRD else None}}})
     api.wait("recover revision", lambda: state("Available"))
     unchanged()
-    print("unapproved digest, invalid sites and replacement objects preserved revision, selectors and Pod UID")
+    api.patch(group, {"spec": {"template": {"spec": {"terminationGracePeriodSeconds": 420}}}})
+    api.wait("explicit default is a no-op", lambda: state("Available"))
+    unchanged()
+    print("invalid candidates and equivalent inputs preserved pins, revision, selectors, binding and Pod UID")
 
 
 def main():
@@ -126,8 +180,10 @@ def main():
     pod = api.bind()
     api.pod_status(pod)
     with api.management(pod) as (calls, _):
-        api.wait("serving Worker", lambda: api.reason("bound-0") == "Available")
-        api.provide_slices(pod)
+        slices = api.provide_slices(pod)
+        if api.GATEWAY_CRD:
+            api.gateway(slices)
+        api.wait("serving Worker", lambda: api.get(api.WORKERS + "/bound-0")["status"].get("currentRevision"))
         hold_serving_worker(pod, calls)
     private_site()
 

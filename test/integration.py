@@ -75,6 +75,8 @@ def wait(label, condition, seconds=25):
         if value:
             return value
         time.sleep(0.2)
+    for item in get(SETS)["items"]:
+        print(item["metadata"]["name"], item.get("status", {}).get("conditions", []), file=sys.stderr)
     raise TimeoutError(label)
 
 
@@ -154,6 +156,10 @@ def start_api():
     for ns in ("research", "outside", "pilot-system"):
         create("/api/v1/namespaces", {"metadata": {"name": ns}})
         create("/api/v1/namespaces/" + ns + "/serviceaccounts", {"metadata": {"name": "default"}})
+    for class_name in ("test", "other-test"):
+        create("/apis/storage.k8s.io/v1/storageclasses", {
+            "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": class_name},
+            "provisioner": "test.example.com", "volumeBindingMode": "WaitForFirstConsumer"})
     manifest = (ROOT / "config/operator.yaml").read_text().replace("MANAGED_NAMESPACE", "research")
     manifest = manifest.replace("PILOT_IMAGE", "example.invalid/piloter" + DIGEST)
     manifest = manifest.replace("HELPER_IMAGE", "example.invalid/piloter" + DIGEST)
@@ -227,6 +233,19 @@ def collect_services(name, worker):
             request("DELETE", path, {"preconditions": {"uid": uid(old)}})
 
 
+def slot(name):
+    claim = wait("data claim for " + name, lambda:
+                 get(WORKERS + "/" + name).get("status", {}).get("dataClaimName"))
+    return claim.removeprefix("data-")
+
+
+def scale_zero(name):
+    path = SETS + "/" + name
+    patch(path, {"spec": {"replicas": 0}})
+    wait("scale to zero", lambda: any(c["reason"] == "ScaledToZero"
+         for c in get(path).get("status", {}).get("conditions", [])), 120)
+
+
 def scaling():
     other = create(SETS.replace("research", "outside"), lab())
     group = create(SETS, lab())
@@ -241,11 +260,11 @@ def scaling():
     scoped_access(zero)
     assert get(PODS.replace("research", "outside") + "/lab-0") is None
     assert get(SETS.replace("research", "outside") + "/lab")["metadata"]["uid"] == uid(other)
-    claim = CORE + "/persistentvolumeclaims/data-" + uid(group) + "-1"
-    key = CORE + "/secrets/key-" + uid(group) + "-1"
+    claim = CORE + "/persistentvolumeclaims/data-" + slot("lab-1")
+    key = CORE + "/secrets/key-" + slot("lab-1")
     identity = uid(get(claim)), uid(get(key))
     for prefix in ("/persistentvolumeclaims/data-", "/secrets/key-"):
-        assert uid(get(CORE + prefix + uid(adjacent) + "-0")) != uid(get(CORE + prefix + uid(group) + "-0"))
+        assert uid(get(CORE + prefix + slot("other-0"))) != uid(get(CORE + prefix + slot("lab-0")))
     print("two Pending Workers with distinct Pods, budgets, PVCs and Services")
     kube("scale", "workerset/lab", "--replicas=1")
     wait("retire lab-1", lambda: get(WORKERS + "/lab-1") is None)
@@ -263,9 +282,18 @@ def scaling():
     replacement, new_worker = pending(1)
     assert uid(one) != uid(replacement) and uid(old_worker) != uid(new_worker)
     assert (uid(get(claim)), uid(get(key))) == identity
+    assert uid(get(CORE + "/persistentvolumeclaims/data-" + slot("lab-1"))) != identity[0]
+    assert uid(get(CORE + "/secrets/key-" + slot("lab-1"))) != identity[1]
     request("DELETE", PODS + "/lab-1", {"preconditions": {"uid": uid(one)}}, (409,))
     assert uid(get(PODS + "/lab-1")) == uid(replacement)
     assert uid(get(PODS + "/other-0")) == uid(peer)
+    # Even a never-granted Pod can already own a WFFC claim.
+    old_slot = slot("other-0")
+    patch(SETS + "/other", {"spec": {"volumeClaimTemplate": {"spec": {"storageClassName": "other-test"}}}})
+    wait("new claim with same image", lambda: (p := get(PODS + "/other-0")) and uid(p) != uid(peer))
+    assert slot("other-0") != old_slot
+    assert get(CORE + "/persistentvolumeclaims/data-" + slot("other-0"))["spec"]["storageClassName"] == "other-test"
+    scale_zero("other")
     request("DELETE", SETS + "/other")
     wait("independent set retirement", lambda: get(SETS + "/other") is None)
     assert uid(get(PODS + "/lab-0")) == uid(zero)
@@ -316,7 +344,7 @@ def admission():
         "metadata": {"name": "second-writer"},
         "spec": {"containers": [{"name": "other", "image": "example.invalid/other"}],
                  "volumes": [{"name": "data", "persistentVolumeClaim": {
-                     "claimName": "data-" + uid(get(LAB)) + "-0"}}]},
+                     "claimName": "data-" + slot("lab-0")}}]},
     }, (403,))
     assert "deletionTimestamp" not in get(pod)["metadata"]
     print("webhook rejects invalid template, permit forgery, direct deletion and eviction")
@@ -344,7 +372,10 @@ NODE = "/api/v1/nodes/source"
 
 
 def node_ready(value):
-    patch(NODE + "/status", {"status": {"conditions": [{"type": "Ready", "status": value}]}})
+    # No node controller in envtest to remove the bootstrap NotReady taint.
+    if value == "True":
+        patch(NODE, {"spec": {"taints": None}})
+    patch(NODE + "/status", {"status": {"capacity": {"cpu": "64", "memory": "256Gi"}, "allocatable": {"cpu": "64", "memory": "256Gi"}, "conditions": [{"type": "Ready", "status": value}]}})
 
 
 def bind():
@@ -354,11 +385,16 @@ def bind():
     if GATEWAY_CRD:
         external(fixture)
     group = create(SETS, fixture)
+    if GATEWAY_CRD:
+        wait("candidate host conflict", lambda: any("outside/conflict" in c["message"]
+             for c in get(SETS + "/bound").get("status", {}).get("conditions", [])))
+        assert get(BOUND) is None and get(ROUTES + "/bound-0-proxy") is None
+        request("DELETE", ROUTES.replace("research", "outside") + "/conflict")
     pod = wait("bound Worker Pod", lambda: get(BOUND))
-    name = "data-" + uid(group) + "-0"
+    name = "data-" + slot("bound-0")
     pvc = CORE + "/persistentvolumeclaims/" + name
     claim = get(pvc)
-    create("/api/v1/nodes", {"metadata": {"name": "source"}})
+    create("/api/v1/nodes", {"metadata": {"name": "source", "labels": {"example.com/kvm": "yes"}}})
     node_ready("True")
     create(BOUND + "/binding", {
         "kind": "Binding", "apiVersion": "v1", "metadata": {"name": "bound-0"},
@@ -405,7 +441,10 @@ def management(pod):
                 self.send_error(403)
                 return
             calls.append(self.path)
-            phase = {"/status": "running", "/drain": "draining", "/seal": "sealed"}.get(self.path)
+            previous = next((a for a in reversed(calls[:-1]) if a in ("/resume", "/drain", "/seal")), None)
+            current = {"/seal": "sealed", "/drain": "draining"}.get(previous, "running")
+            phase = {"/status": current, "/drain": "draining", "/seal": "sealed",
+                     "/resume": "running", "/health": "running"}.get(self.path)
             if self.path.startswith("/reload/"):
                 phase = "applied"
             if not phase:
@@ -487,6 +526,10 @@ def lifecycle():
         wait("recover original Node", lambda: reason("bound-0") == "Available")
         selectors(uid(pod))
         print("TLS management, Area reload and Node loss/recovery passed with simulated status")
+        wait("hot revision confirmed before next fault", lambda:
+             not get(WORKERS + "/bound-0")["status"].get("update") and
+             any(c["type"] == "Available" and c["status"] == "True"
+                 for c in get(WORKERS + "/bound-0")["status"]["conditions"]))
         endpoints, attachment = protect_old_execution(pod)
         patch(SETS + "/bound", {"spec": {"resources": {"requests": {"cpu": "7"}}}})
         wait("hold drain", lambda: reason("bound-0") == "Draining")
@@ -510,9 +553,9 @@ def lifecycle():
         request("DELETE", BOUND, {"gracePeriodSeconds": 0, "preconditions": {"uid": uid(pod)}},
                 tls=operator_tls)
         replace_after_detachment(pod, attachment)
+        original = get(BOUND)
         force_exit()
-        wait("finalize after verified exit", lambda: get(SETS + "/bound") is None)
-        assert get(BOUND) is None
+        wait("finalize after verified exit", lambda: (get(BOUND) or {}).get("metadata", {}).get("uid") != uid(original))
         print("drain, seal, permit revocation, terminal status and finalizer release passed")
 
 
@@ -524,6 +567,23 @@ def external(fixture):
     kube("create", "-f", GATEWAY_CRD)
     kube("wait", "--for=condition=Established", "crd/httproutes.gateway.networking.k8s.io",
          "--timeout=15s")
+    gw_path = "/apis/gateway.networking.k8s.io/v1/namespaces/pilot-system/gateways"
+    crds = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+    group = "gateway.networking.k8s.io"
+    if not get(crds + "/gateways." + group):
+        create(crds, {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+               "metadata": {"name": "gateways." + group, "annotations": {
+               "api-approved.kubernetes.io": "unapproved, test fixture only"}}, "spec": {
+               "group": group, "scope": "Namespaced",
+               "names": {"kind": "Gateway", "plural": "gateways", "singular": "gateway"},
+               "versions": [{"name": "v1", "served": True, "storage": True,
+                             "schema": {"openAPIV3Schema": {"type": "object",
+                             "x-kubernetes-preserve-unknown-fields": True}}}]}})
+        kube("wait", "--for=condition=Established", "crd/gateways." + group, "--timeout=15s")
+    create(gw_path, {"apiVersion": group + "/v1", "kind": "Gateway", "metadata": {"name": "pilot"},
+           "spec": {"listeners": [{"name": "https", "protocol": "HTTPS", "port": 443,
+                     "allowedRoutes": {"namespaces": {"from": "All"}}}]},
+           "status": {"conditions": [{"type": "Programmed", "status": "True", "observedGeneration": 1}]}})
     create(ROUTES.replace("research", "outside"), {
         "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
         "metadata": {"name": "conflict"}, "spec": {
@@ -567,13 +627,6 @@ def gateway(slices):
                    for c in get(WORKERS + "/bound-0")["status"]["conditions"])
 
     proxy = ROUTES + "/bound-0-proxy"
-    def conflicting():
-        return any("outside/conflict" in c["message"]
-                   for c in get(WORKERS + "/bound-0")["status"]["conditions"])
-
-    wait("conflicting route in another namespace", conflicting)
-    assert get(proxy) is None and get(ROUTES + "/bound-0-api") is None and not ready()
-    request("DELETE", ROUTES.replace("research", "outside") + "/conflict")
     wait("API route after conflict resolution", lambda: get(ROUTES + "/bound-0-api"))
     assert get(proxy) is None and not ready()
     accept("api", True)
@@ -669,6 +722,7 @@ def scale_test(count):
     assert len(get(WORKERS + selector)["items"]) == count
     assert len(get(SERVICES + selector)["items"]) == 2 * count
     print(f"{count} Pending Pods, {2*count} Services, {len(json.dumps(data))} bytes of set status")
+    scale_zero("scale")
     request("DELETE", name)
     wait("scale fixture cleanup", lambda: get(name) is None, 45 + 3 * count)
 
@@ -715,8 +769,8 @@ def force_exit():
     patch(BOUND + "/status", {"status": {"phase": "Failed", "containerStatuses": [status]}})
     wait("untrusted hard-kill record", lambda: reason("bound-0") == "RecoveryBlocked")
     request("DELETE", BOUND, {"gracePeriodSeconds": 0}, (403,))
-    request("DELETE", SETS + "/bound")
-    wait("retiring hard-killed Pod", lambda: get(WORKERS + "/bound-0")["spec"]["desiredState"] == "Retired")
+    request("DELETE", SETS + "/bound", expect=(403,))
+    assert not get(SETS + "/bound")["metadata"].get("deletionTimestamp")
     assert uid(get(BOUND)) == uid(pod) and "deletionTimestamp" not in get(BOUND)["metadata"]
     exit_info["reason"] = "Error"
     patch(BOUND + "/status", {"status": {"containerStatuses": [status]}})
@@ -738,6 +792,7 @@ def main():
     maintenance(zero, one)
     old_workers = get(WORKERS)["items"]
     old_uid = uid(get(LAB))
+    old_slot = slot("lab-0")
     kube("scale", "workerset/lab", "--replicas=0")
     wait("scale to zero", lambda: get(LAB)["status"].get("replicas") == 0)
     assert not get(WORKERS)["items"] and not get(PODS)["items"]
@@ -751,7 +806,9 @@ def main():
     assert uid(newer) != old_uid
     pending(0)
     for prefix in ("/persistentvolumeclaims/data-", "/secrets/key-"):
-        assert uid(get(CORE + prefix + old_uid + "-0")) != uid(get(CORE + prefix + uid(newer) + "-0"))
+        assert uid(get(CORE + prefix + old_slot)) != uid(get(CORE + prefix + slot("lab-0")))
+    request("DELETE", LAB, expect=(403,))
+    scale_zero("lab")
     request("DELETE", LAB)
     wait("same-name teardown", lambda: get(LAB) is None)
     print("restart, scale to zero, WorkerSet deletion and same-name recreation passed")

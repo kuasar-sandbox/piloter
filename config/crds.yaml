@@ -34,6 +34,10 @@ spec:
             spec:
               type: object
               properties:
+                updateStrategy:
+                  type: object
+                  properties:
+                    drainPolicy: {type: string, enum: [Automatic, Manual]}
                 replicas:
                   type: integer
                   format: int32
@@ -166,6 +170,8 @@ spec:
                 readyReplicas: {type: integer, format: int32}
                 updatedReplicas: {type: integer, format: int32}
                 observedGeneration: {type: integer, format: int64}
+                activeOperationID: {type: string}
+                activeWorker: {type: string}
                 selector: {type: string}
                 currentRevision: {type: string}
                 updateRevision: {type: string}
@@ -204,6 +210,8 @@ spec:
       subresources:
         status: {}
       additionalPrinterColumns:
+        - {name: Action, type: string, jsonPath: .status.update.requiredAction}
+        - {name: Phase, type: string, jsonPath: .status.update.phase}
         - {name: State, type: string, jsonPath: .spec.desiredState}
         - {name: Ready, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].status'}
         - {name: Node, type: string, jsonPath: .status.nodeName}
@@ -226,6 +234,38 @@ spec:
               properties:
                 observedGeneration: {type: integer, format: int64}
                 currentRevision: {type: string}
+                update:
+                  type: object
+                  properties:
+                    operationID: {type: string}
+                    sourceRevision: {type: string}
+                    targetRevision: {type: string}
+                    sourcePodUID: {type: string}
+                    sourceDataGeneration: {type: string}
+                    targetReplicas: {type: integer, format: int32}
+                    requiredAction: {type: string}
+                    actions: {type: object, additionalProperties: {type: string}}
+                    phase: {type: string}
+                    shrink: {type: boolean}
+                    maintenance: {type: boolean}
+                    renewal: {type: boolean}
+                    confirmed: {type: boolean}
+                    targetGranted: {type: boolean}
+                    committed: {type: boolean}
+                    bootstrapPodUID: {type: string}
+                    bootstrapped: {type: boolean}
+                    started: {type: boolean}
+                activeDataGeneration: {type: string}
+                dataImageDigest: {type: string}
+                previousData:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                lastOperationID: {type: string}
+                bootstrapRequired: {type: boolean}
+                permitIssued: {type: boolean}
+                dataWriterUIDs: {type: array, items: {type: string}}
+                sealedPodUID: {type: string}
+                podHash: {type: string}
                 podRef:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true

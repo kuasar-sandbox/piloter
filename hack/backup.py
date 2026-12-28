@@ -86,6 +86,22 @@ def sites(args, spec, revision):
     return {"references": refs, "revision": revision}
 
 
+def frozen_site(args, spec, revision, owner):
+    data = revision["data"]
+    version = data["siteRevision"]
+    if "siteSecret" not in data:
+        require("renderer" not in data, "missing frozen site reference")
+        return sites(args, spec, version)
+    name = data["siteSecret"]
+    require(name == revision["metadata"]["name"] + "-site", "wrong frozen site name")
+    secret = get(args.namespace, "secret", name)
+    require(secret.get("immutable") and any(r.get("controller") and r["uid"] == owner
+            for r in secret["metadata"]["ownerReferences"]), "frozen site owner mismatch")
+    require(secret["data"].get("manifest.yaml") and sha(canonical(secret["data"]))[:24] == version,
+            "frozen site does not match revision")
+    return {"references": {"Secret": identity(secret)}, "revision": version}
+
+
 def evidence(args):
     ns = args.namespace
     w = get(ns, "workers." + GROUP, args.worker)
@@ -105,8 +121,14 @@ def evidence(args):
     uid, index = group["metadata"]["uid"], str(spec["ordinal"])
     require(owners[0]["uid"] == uid == meta["labels"][PREFIX + "set-uid"]
             and args.worker == group["metadata"]["name"] + "-" + index
-            and 0 <= spec["ordinal"] < group["spec"].get("replicas", 1), "Worker identity mismatch")
+            and spec["ordinal"] >= 0, "Worker identity mismatch")
+    require(not status.get("previousData"), "pending data generation")
+    generation = status.get("activeDataGeneration", "")
     slot = uid + "-" + index
+    if generation and generation != "legacy":
+        require(re.fullmatch(r"[0-9a-f]{24}", generation), "invalid data generation")
+        slot += "-" + generation
+    require(status["dataClaimName"] == "data-" + slot, "unexpected data claim name")
     claim = get(ns, "pvc", "data-" + slot)
     key = get(ns, "secret", "key-" + slot)
     record = get(ns, "configmap", "bound-" + slot)
@@ -150,8 +172,26 @@ def evidence(args):
     revision = get(ns, "controllerrevisions.apps", "pilot-" + uid + "-" + rev)
     require(any(x.get("controller") and x["uid"] == uid
                 for x in revision["metadata"]["ownerReferences"]), "revision owner mismatch")
+    extra = {}
+    if generation:
+        digest = status["dataImageDigest"]
+        require(status.get("permitIssued") and pod in status.get("dataWriterUIDs", [])
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                and revision["data"]["image"].endswith("@" + digest),
+                "unverified generation image or writer")
+        if generation != "legacy":
+            require(binding.get("generation") == generation and binding.get("imageDigest") == digest,
+                    "binding generation mismatch")
+        receipt = get(ns, "configmap", "bound-" + slot + "-history")
+        proof = receipt["data"]
+        require(receipt.get("immutable") and proof.get("pod") and proof["worker"] == meta["uid"]
+                and proof["generation"] == generation and proof["imageDigest"] == digest
+                and proof["binding"] == status["dataBindingUID"]
+                and all(proof[k] == binding[k] for k in ("key", "claim", "volume")),
+                "permit receipt mismatch")
+        extra = {"dataGeneration": generation, "permitReceipt": identity(receipt)}
     return {
-        "namespace": ns, "workerSet": identity(group), "worker": identity(w),
+        **extra, "namespace": ns, "workerSet": identity(group), "worker": identity(w),
         "execution": {"node": status["nodeName"], "nodeUID": status["nodeUID"],
                       "containerID": status["containerID"], "stoppedPodUID": pod},
         "dataIdentity": {"PILOT_SET_UID": uid, "PILOT_ORDINAL": index, "PILOT_POD_UID": pod},
@@ -159,7 +199,7 @@ def evidence(args):
         "keySecret": identity(key), "bindingSHA256": sha(canonical(binding)),
         "keyCheck": sha(b"pilot-offline-key-check\0" + secret),
         "revision": identity(revision), "image": revision["data"]["image"],
-        "site": sites(args, group["spec"], revision["data"]["siteRevision"]),
+        "site": frozen_site(args, group["spec"], revision, uid),
     }, secret
 
 

@@ -2,7 +2,7 @@
 
 Deploy independent [Kuasar Sandbox](https://github.com/kuasar-sandbox/kuasar-sandbox) Workers on Kubernetes. Each Worker runs the native standalone control plane, Proxy and KVM data plane in one system container. A WorkerSet can place multiple Workers on one Kubernetes node. Sandboxes, builds and snapshots stay in the native APIs.
 
-[中文部署和运维指南](docs/operations_zh.md) · [Design and acceptance criteria](https://github.com/kuasar-sandbox/kuasar-sandbox/issues/622) · [Releases](https://github.com/kuasar-sandbox/piloter/releases)
+[中文部署和运维指南](docs/operations_zh.md) · [WorkerSet lifecycle proposal](https://github.com/kuasar-sandbox/piloter/issues/3) · [Releases](https://github.com/kuasar-sandbox/piloter/releases)
 
 ## Install a paired candidate
 
@@ -38,16 +38,24 @@ The test creates and deletes a disposable sandbox. Set `SANDBOX_USER=root` for m
 
 ## Update and observe
 
-Pilot validates embedded Kubernetes fields, the site storage and socket contract, and each ordinal's generated endpoints. Before dispatching a new Pod revision, it issues API server dry-runs for that ordinal. Allow quota headroom for the extra Pod evaluated in dry-run. An `InvalidSpec` or `Blocked` group condition identifies a rejected change. Image availability, actual volume attachment and node capacity require live checks. Specify a qualified manifest digest for private registries. The installer retains previous pins across upgrades. Explicitly approved additional images go in `COMPATIBLE_WORKER_IMAGES` as comma-separated, fully qualified digest references.
+Each stable Worker implements one immutable ControllerRevision. The revision references immutable Secrets for the rendered inputs and site files. Pilot evaluates all affected ordinals before dispatch, then advances one Worker at a time. Inspect `status.activeWorker` on the WorkerSet and `status.update` on that Worker for the resource actions, source, target, operation ID and phase. A successful dry-run checks admission and quota. Leave room for an extra Pod, runtime Secret and replacement claim. Verify image availability, eligible node capacity, storage and business dependencies separately.
 
-Rollouts include automatic renewal of the per-Pod credentials during their final 30 days. A new revision or rollback reuses the active ordinal until both Service backends are available. Back up the original site inputs and database key before changes. A ControllerRevision stores references and digests. To revert, restore the exact prior site files, helper and Worker digest. Changes to generated Conductor settings can trigger a rolling replacement.
+| Change | Action |
+| --- | --- |
+| Existing egress policy or supported endpoint metadata | New revision, keep the Pod, verify the actual reload or endpoint change |
+| Resources, native configuration, scheduling, egress enablement or changes to endpoint specs | Drain and replace the Pod on its original data generation |
+| Per-Pod management credentials due within 30 days | Drain and renew under the same revision |
+| Worker image digest or volume claim template | Manual retirement, fresh claim, database key and binding, then manual bootstrap |
+| Scale down | Retire each removed Worker manually, highest ordinal first |
 
-### Upgrade from RC.1
+Use digest references for private images. The installer pins the operator, helper and default Worker. It retains previously approved Worker digests and accepts additional verified references in `COMPATIBLE_WORKER_IMAGES`. Approval covers the native startup and maintenance protocol. Every change to the Worker digest still requires a fresh data generation. Pin sidecar, init container and image volume references by digest. Custom Pod template ConfigMaps and Secrets must exist, be immutable and keep their UIDs. Use new names for replacements. Additional persistent volumes and unversioned projections cannot be isolated across generations and are rejected. Site inputs can change because Pilot snapshots their effective files.
 
-1. Schedule a maintenance window, [rehearse recovery](docs/recovery.md) and retain the original site files, claims, keys, bindings and image references. Verify the new candidate and import both images on every eligible node.
-2. In the new installation directory, source `config/images.env`, export `PILOT_IMAGE` and `WORKER_IMAGE`, then run `HELPER_IMAGE="$PILOT_IMAGE" config/install.sh` with the original `PILOT_NAMESPACE`. This explicitly selects the matching in-Pod helper. The installer otherwise retains the previous helper.
-3. Set `spec.image` on each existing WorkerSet to the new `WORKER_IMAGE`. If the template specifies the worker container image, update that field in the same edit. Updating only the operator leaves the old Worker digest pinned, including after Pod replacement. The RC.1 image lacks the new CRI startup and egress recovery behavior.
-4. Check that the WorkerSet has observed the new generation, all Workers are available and the current and update revisions match. Inspect the `worker` and `pilot-install` images in every Pod against the new digest pair. For local egress, also check `EgressReady` and the applied Area revision before testing traffic.
+### Upgrade an existing installation
+
+1. Freeze changes and finish or cancel outstanding operations using the original controller. Recover any needed legacy scaled-down Workers and [rehearse backups](docs/recovery.md) before migration. Keep the existing inputs, pins, keys, claims and binding records.
+2. Verify the paired candidate and import its images on every eligible node. Run `config/install.sh` from the new archive with the original managed namespace. The helper must have the operator's digest, including when mirrored. Verify the new CRDs, deployment and validating webhook before accepting writes. Existing sets retain their frozen defaults. Installation alone does not select a new Worker image for them.
+3. Check the source Pod, image, revision and generation on every Worker. A verified legacy binding keeps its original name. Missing execution evidence or conflicting legacy storage requires manual investigation. Once new generation records exist, keep a controller capable of reading them.
+4. Set `spec.image` to the approved new Worker digest. Update any explicit worker image in the template in the same edit. Use the [retirement procedure](#retirement-and-bootstrap) for each ordinal. Check the actual images, matching current and target revisions, backend health and configured routes and egress before resuming normal deployment.
 
 | Signal | What it verifies |
 | --- | --- |
@@ -62,14 +70,47 @@ Two admission replicas share a Lease for reconciliation. The leader publishes bo
 ## Operations
 
 ```sh
-kubectl -n research scale workerset/lab --replicas=2
 kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance=true
 kubectl -n research get worker/lab-0 -o yaml
 # Once maintenance is complete, restore the same ordinal.
 kubectl -n research annotate worker/lab-0 pilot.kuasar-sandbox.io/maintenance-
 ```
 
-Allow active jobs and sandboxes to drain. A Pod's disappearance is insufficient evidence to release its volume. For `RecoveryBlocked` check the original execution, kubelet records and storage attachment before intervening. Use the [offline backup and recovery rehearsal](docs/recovery.md) before planned changes. Scaling down retains the claim, key and binding record. Deleting and recreating a WorkerSet allocates a new identity.
+**Drain** closes admission and waits for active jobs and sandboxes. It keeps local business state for recovery on the same generation. Ordinary drains start automatically. With `spec.updateStrategy.drainPolicy: Manual`, issue the drain command below in `WaitingForDrain`. For temporary downtime use maintenance and wait for the Worker's Ready condition reason to become `Maintenance` before offline access. See [backup and recovery](docs/recovery.md).
+
+### Retirement and bootstrap
+
+**Retirement** permanently removes a generation from service. A replica decrease or a new image requests retirement. A human must initiate and confirm it for each previously authorized Worker. Run `pilot-ctl` from the matching build with the same Kubernetes context. Inspect the operation first.
+
+```sh
+worker=$(kubectl -n research get workerset lab -o jsonpath='{.status.activeWorker}')
+kubectl -n research get worker "$worker" -o yaml
+op=$(kubectl -n research get worker "$worker" -o jsonpath='{.status.update.operationID}')
+```
+
+In `WaitingForRetirement` (or `WaitingForDrain` for manual ordinary drains), start the drain for this operation.
+
+```sh
+pilot-ctl worker drain "$worker" -n research --operation "$op"
+```
+
+For retirement, wait for `Drained`. Account for paused sandboxes, checkpoints, outstanding results and local artifacts. Finish exports and verify they are usable independently. In `Drained`, request sealing and review the resulting `Sealed` execution and generation before confirming by typing the operation ID. A Worker already sealed for maintenance can go directly to confirmation.
+
+```sh
+pilot-ctl worker retire "$worker" -n research --operation "$op"
+```
+
+Pilot withdraws traffic, verifies termination and detachment, and retains the PVC, key, binding and receipts. It never deletes a PV. For a replacement, the first startup permit commits the new generation, even before readiness. In `WaitingForBootstrap`, supply independently authorized credentials and templates, exercise the new Pod directly and confirm only after successful checks. The [quick start](docs/quickstart.md) supports this test without publishing the Worker.
+
+```sh
+pilot-ctl worker bootstrap "$worker" -n research --operation "$op"
+```
+
+For **rollback**, restore the source configuration and exact digest. Pilot can resume the source generation only after proving the replacement never received a permit and is no longer using storage. Once a permit was issued, repair that generation first. Returning to a different digest requires another retirement and a third, fresh generation. Resolve `RecoveryBlocked` using original node, container, binding and attachment evidence. Never bypass finalizers or manually remount a retired claim.
+
+For **uninstall**, scale separately to zero and finish each retirement. Re-expansion creates new Workers and empty generations. Before deleting the empty WorkerSet, archive all required inputs and evidence and verify zero actual replicas, no active operation and removal of owned runtime resources. Orphan deletion and changes to a deleting set's spec are rejected. Delete the validating webhook and operator only after the sets are gone. Protect retained resources from namespace deletion.
+
+Before upgrading the operator, freeze changes and complete any ongoing deletions under the installed version. The installer stops before changing CRDs if a WorkerSet is being deleted. Historical deletions may lack the revision inputs and retirement confirmations needed for safe adoption.
 
 ## Develop
 

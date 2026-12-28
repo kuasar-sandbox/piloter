@@ -23,10 +23,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -34,10 +37,12 @@ import (
 )
 
 const (
-	Dir    = "/opt/pilot/auth/"
-	Permit = "pilot.kuasar-sandbox.io/authorized"
-	Label  = "pilot.kuasar-sandbox.io/pod-uid"
-	Areas  = "/opt/pilot/net/areas.json"
+	Dir        = "/opt/pilot/auth/"
+	Permit     = "pilot.kuasar-sandbox.io/authorized"
+	Generation = "pilot.kuasar-sandbox.io/data-generation"
+	Writers    = "pilot.kuasar-sandbox.io/data-writers"
+	Label      = "pilot.kuasar-sandbox.io/pod-uid"
+	Areas      = "/opt/pilot/net/areas.json"
 )
 
 func Random() string { var key [32]byte; rand.Read(key[:]); return hex.EncodeToString(key[:]) }
@@ -82,7 +87,21 @@ func Authorize(ctx context.Context) error {
 				return errors.New("stale Pod identity")
 			}
 			if p.GetAnnotations()[Permit] == id {
-				return nil
+				if p.GetAnnotations()[Generation] == "" {
+					// A pre-generation Pod has no writer annotation. Keep its
+					// native identity checks only for the old, unsuffixed PVC.
+					slot := "data-" + os.Getenv("PILOT_SET_UID") + "-" + os.Getenv("PILOT_ORDINAL")
+					volumes, _, _ := unstructured.NestedSlice(p.Object, "spec", "volumes")
+					for _, raw := range volumes {
+						v, _ := raw.(map[string]any)
+						claim, _, _ := unstructured.NestedString(v, "persistentVolumeClaim", "claimName")
+						if v["name"] == "pilot-data" && claim == slot {
+							return nil
+						}
+					}
+					return errors.New("missing data generation")
+				}
+				return verifyDirectory("/var/lib/node-infra", p.GetAnnotations()[Writers])
 			}
 		}
 		select {
@@ -91,6 +110,45 @@ func Authorize(ctx context.Context) error {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// The native launcher holds the directory lock for this entire check.
+// A recycled volume may still carry a perfectly valid set UID and ordinal.
+// Only Pod UIDs actually granted access in this generation can be writers.
+func verifyDirectory(dir, writers string) error {
+	identity := filepath.Join(dir, ".pilot-identity")
+	info, err := os.Lstat(identity)
+	if os.IsNotExist(err) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.Name() != "lost+found" || !e.IsDir() {
+				return errors.New("new data directory is not empty")
+			}
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if writers == "" || !info.Mode().IsRegular() || info.Size() > 16384 {
+		return errors.New("unexpected data directory identity")
+	}
+	raw, err := os.ReadFile(identity)
+	if err != nil {
+		return err
+	}
+	var prior map[string]string
+	if err = json.Unmarshal(raw, &prior); err != nil {
+		return err
+	}
+	if prior["PILOT_SET_UID"] != os.Getenv("PILOT_SET_UID") || prior["PILOT_ORDINAL"] != os.Getenv("PILOT_ORDINAL") ||
+		prior["PILOT_POD_UID"] == "" || !slices.Contains(strings.Split(writers, ","), prior["PILOT_POD_UID"]) {
+		return errors.New("unexpected writer from another data generation")
+	}
+	return nil
 }
 
 type State struct {

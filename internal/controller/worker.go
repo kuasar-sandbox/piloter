@@ -33,7 +33,10 @@ type instance struct {
 func (i *instance) wait(reason, msg string) error {
 	// Endpoint and policy evidence belongs to a live Pod. Once we
 	// withdraw it, never report the previous Pod's success as current.
-	if reason != "Draining" && reason != "DrainBlocked" && reason != "SealBlocked" {
+	if u := i.w.Status.Update; u != nil && u.Phase == "Verifying" {
+		u.Phase = "Applying"
+	}
+	if reason != "WaitingForBootstrap" && reason != "Draining" && reason != "DrainBlocked" && reason != "SealBlocked" {
 		for _, t := range []string{"GatewayReady", "EgressReady"} {
 			if meta.IsStatusConditionTrue(i.w.Status.Conditions, t) {
 				condition(&i.w.Status.Conditions, i.w.Generation, t, false, "Unreachable", "awaiting confirmation from the serving Pod")
@@ -93,6 +96,7 @@ func (i *instance) reconcile() error {
 		return err
 	}
 	running := w.Spec.DesiredState == "Running"
+	u := s.Update
 	if i.p == nil {
 		if s.AuthorizedPodUID != "" && s.StoppedPodUID != s.AuthorizedPodUID {
 			return i.blocked("missing authorized Pod without a verified exit")
@@ -116,7 +120,20 @@ func (i *instance) reconcile() error {
 				return err
 			}
 			if w.Spec.DesiredState == "Retired" {
+				if s.PermitIssued && (u == nil || !u.Confirmed || !u.Shrink || u.SourceDataGeneration != s.ActiveDataGeneration || u.SourcePodUID != s.StoppedPodUID) {
+					return i.blocked("missing retirement confirmation")
+				}
+				operation := ""
+				if u != nil {
+					operation = u.OperationID
+				}
+				if err := i.retireGeneration(operation); err != nil {
+					return i.blocked(err.Error())
+				}
 				return i.retire()
+			}
+			if u == nil || !u.Shrink {
+				s.Update = nil
 			}
 			return i.wait("Maintenance", "stopped; remove maintenance annotation to start")
 		}
@@ -125,6 +142,31 @@ func (i *instance) reconcile() error {
 		}
 		if w.Spec.RevisionName != i.version {
 			return i.wait("WaitingForUpdate", "waiting for rollout")
+		}
+		if u != nil && u.Phase != "Applying" && u.Phase != "Restoring" && u.Phase != "WaitingForBootstrap" && u.Phase != "Verifying" {
+			if u.Phase == "Stopping" {
+				return i.blocked("waiting for verified source shutdown")
+			}
+			// A crashed, verified execution recovers under its original revision.
+			s.Update = nil
+		}
+		opID := ""
+		switchData := false
+		if u != nil && u.Phase != "Restoring" {
+			opID = u.OperationID
+			switchData = u.Confirmed && !u.Shrink && !u.Committed
+			// A never-granted Pending Pod may already own a PVC. A changed
+			// claim template must not silently keep the old allocation.
+			if !s.PermitIssued && s.PreviousData == nil && u.Actions["storage"] == "Replace" && u.SourceDataGeneration == s.ActiveDataGeneration {
+				switchData = true
+			}
+		}
+		changed, err := i.prepareGeneration(switchData, opID)
+		if err != nil {
+			return i.blocked(err.Error())
+		}
+		if changed {
+			return i.wait("PreparingData", "generation identity recorded")
 		}
 		plan, err := render.Build(i.set, w.Spec.Ordinal, i.defaults)
 		if err != nil {
@@ -159,6 +201,7 @@ func (i *instance) reconcile() error {
 		s.ContainerID = ""
 		s.AuthorizedPodUID = ""
 		s.StoppedPodUID = ""
+		s.SealedPodUID = ""
 		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
 		s.Egress = v1.EgressStatus{}
 		return i.wait("Starting", "waiting for scheduling and volume binding")
@@ -179,6 +222,7 @@ func (i *instance) reconcile() error {
 		s.PodRef = &v.ObjectReference{Name: pod.Name, UID: uid, Namespace: w.Namespace}
 		s.AuthorizedPodUID = ""
 		s.StoppedPodUID = ""
+		s.SealedPodUID = ""
 		s.NodeUID = ""
 		s.ContainerID = ""
 		s.NodeName = ""
@@ -206,12 +250,33 @@ func (i *instance) reconcile() error {
 		cancellation != "" && (approval == "" || granted != "" || permit != "") {
 		return i.blocked("unexpected startup permit")
 	}
+	if granted != "" && (s.ActiveDataGeneration != "" || s.CurrentRevision != "") {
+		changed, err := i.commitGeneration()
+		if err != nil {
+			return i.blocked(err.Error())
+		}
+		if u != nil && uid != u.SourcePodUID && pod.Labels[revLabel] == u.TargetRevision && !u.TargetGranted {
+			u.TargetGranted = true
+			changed = true
+		}
+		if changed {
+			return i.wait("Starting", "startup grant recorded")
+		}
+	}
 	if authorized && s.StoppedPodUID == uid {
 		return i.finish()
 	}
 	stopped := main != nil && main.State.Terminated != nil
 	terminating := pod.DeletionTimestamp != nil || pod.Status.Phase == v.PodFailed || pod.Status.Phase == v.PodSucceeded || stopped
-	outdated := pod.Labels[revLabel] != w.Spec.RevisionName || w.Annotations[renewPodUID] == string(uid)
+	outdated := pod.Labels[revLabel] != w.Spec.RevisionName
+	if hash := pod.Labels[prefix+"pod-hash"]; hash != "" {
+		outdated = hash != i.podHash
+	} else if i.legacyVersion != "" && pod.Labels[revLabel] == i.legacyVersion && i.podHash != "" {
+		outdated = false
+	}
+	if u != nil && u.Phase == "Restoring" && s.PreviousData != nil {
+		outdated = true
+	}
 	replace := !running || (i.configErr == nil && outdated && !i.holdReplacement)
 	// Authorization is durable one reconcile before the actual grant.
 	// A conditional cancellation races the grant on the same Pod version.
@@ -276,42 +341,11 @@ func (i *instance) reconcile() error {
 		}
 		return i.wait("Binding", err.Error())
 	}
-	if replace && running && s.CurrentRevision != "" {
-		// Ready=False may just be a transient error. Ask the original
-		// process whether the disruption has actually started.
-		state, err := i.call("status")
-		if err != nil {
-			return i.blocked(err.Error())
-		}
-		switch state.Phase {
-		case "running":
-			i.rolloutErr = i.beforeDrain()
-			replace = i.rolloutErr == nil
-		case "draining", "sealed":
-			// Finish an existing retirement even if a peer went away.
-		default:
-			return i.wait("DrainBlocked", "unknown maintenance phase")
-		}
+	if u != nil && (u.Phase == "Draining" || u.Phase == "Drained" || u.Phase == "Sealed" || u.Phase == "Stopping") {
+		return i.drain()
 	}
 	if replace {
-		state, err := i.call("drain")
-		if err != nil {
-			return i.wait("DrainBlocked", err.Error())
-		}
-		if !state.Drained {
-			return i.wait("Draining", state.Summary())
-		}
-		state, err = i.call("seal")
-		if err != nil {
-			return i.wait("SealBlocked", err.Error())
-		}
-		if !state.Sealed() {
-			return i.wait("Draining", state.Summary())
-		}
-		if err = i.detach(uid); err != nil {
-			return i.wait("RemovingEndpoints", err.Error())
-		}
-		return i.requestDelete()
+		return i.blocked("granted execution requires a new operation")
 	}
 	if i.configErr != nil && s.CurrentRevision == "" {
 		return i.wait("InvalidSpec", i.configErr.Error())
@@ -356,6 +390,9 @@ func (i *instance) reconcile() error {
 		return i.wait("Authorizing", "volume and node binding verified")
 	}
 	if pod.Annotations[management.Permit] != string(uid) {
+		if err := i.validatePodData(); err != nil {
+			return i.blocked(err.Error())
+		}
 		if pod.Status.Phase == v.PodRunning && s.ContainerID == "" {
 			return i.wait("Starting", "waiting for container ID")
 		}
@@ -363,6 +400,12 @@ func (i *instance) reconcile() error {
 			return err
 		}
 		return i.wait("Starting", "startup authorized")
+	}
+	if u != nil && u.Phase == "Applying" && u.RequiredAction == "None" {
+		if err := i.beforeDrain(); err != nil {
+			i.rolloutErr = err
+			return i.wait("UpdateBlocked", err.Error())
+		}
 	}
 	if !ready(pod) {
 		// Failed egress can itself hold readiness down. Retry a pending
@@ -385,17 +428,26 @@ func (i *instance) reconcile() error {
 	if err != nil {
 		return i.blocked(err.Error())
 	}
+	previousReceipt := s.Egress.AppliedAreasRevision
 	pending, err := i.syncEgress(plan, true)
 	if err != nil {
 		return err
 	}
 	if pending {
+		// Invalidation is persisted before the new policy is published.
+		// Keep the old, confirmed path attached during that write barrier.
+		if previousReceipt != "" && previousReceipt != i.areas && s.Egress.AppliedAreasRevision == "" {
+			return i.wait("ConfiguringEgress", "persisting revision change before reload")
+		}
 		if err := i.detach(uid); err != nil {
 			return err
 		}
 		return i.wait("ConfiguringEgress", "waiting for local Area confirmation")
 	}
 	if state.Phase != "running" {
+		if s.SealedPodUID != uid && (u == nil || u.Phase != "Restoring") && pod.Labels[management.Label] == string(uid) {
+			return i.wait("Maintenance", "externally maintained execution")
+		}
 		if _, err = i.call("health"); err != nil {
 			return i.wait("Restoring", err.Error())
 		}
@@ -407,6 +459,13 @@ func (i *instance) reconcile() error {
 			return i.wait("Restoring", "maintenance still active")
 		}
 	}
+	if s.BootstrapRequired {
+		if u != nil && u.Committed {
+			u.BootstrapPodUID = uid
+			u.Phase = "WaitingForBootstrap"
+		}
+		return i.wait("WaitingForBootstrap", "verify credentials, templates and native workload on the new generation")
+	}
 	if pod.Labels[management.Label] != string(uid) {
 		if _, err = i.patch(pods, i.p, map[string]any{"labels": map[string]string{management.Label: string(uid)}}); err != nil {
 			return err
@@ -415,7 +474,6 @@ func (i *instance) reconcile() error {
 	if err = i.endpoints(plan, string(uid)); err != nil {
 		return err
 	}
-	s.CurrentRevision = w.Spec.RevisionName
 	condition(&s.Conditions, w.Generation, "Ready", true, "Available", "authenticated Conductor and Proxy ready")
 	if i.certificateDue() {
 		condition(&s.Conditions, w.Generation, "CredentialsExpiring", true, "RenewalDue", "management credentials pending ordered renewal")
@@ -423,6 +481,18 @@ func (i *instance) reconcile() error {
 		meta.RemoveStatusCondition(&s.Conditions, "CredentialsExpiring")
 	}
 	i.checkAvailability()
+	if meta.IsStatusConditionTrue(s.Conditions, "Available") && (len(plan.Egress.VNIs) == 0 || meta.IsStatusConditionTrue(s.Conditions, "EgressReady")) {
+		if u != nil && u.Phase != "Verifying" && u.Phase != "Restoring" && u.Phase != "WaitingForDrain" && u.Phase != "WaitingForRetirement" && u.Phase != "Prepared" {
+			u.Phase = "Verifying"
+		} else if u == nil || u.Phase == "Verifying" || u.Phase == "Restoring" {
+			s.CurrentRevision = w.Spec.RevisionName
+			s.PodHash = i.podHash
+			s.SealedPodUID = ""
+			s.Update = nil
+		}
+	} else if u != nil && u.Phase == "Verifying" {
+		u.Phase = "Applying"
+	}
 	return nil
 }
 
@@ -617,6 +687,30 @@ func (i *instance) finish() error {
 	return i.wait("Releasing", "waiting for prior Pod deletion")
 }
 func (i *instance) retire() error {
+	// Wait for ingress cleanup before releasing the Worker name. Only touch
+	// objects tied to this Worker UID; retained data has no owner reference.
+	for _, role := range []string{"api", "proxy"} {
+		name := i.w.Name + "-" + role
+		for _, r := range []resource{routes, services} {
+
+			x, err := i.get(r, name)
+			if err != nil {
+				return err
+			}
+			if x == nil {
+				continue
+			}
+			if err = checkOwner(x, i.x); err != nil {
+				return err
+			}
+			if x.GetDeletionTimestamp() == nil {
+				if err = i.remove(r, x); err != nil {
+					return err
+				}
+			}
+			return i.wait("Retiring", "waiting for owned ingress removal")
+		}
+	}
 	i.deleted = true
 	if i.x.GetDeletionTimestamp() == nil {
 		return i.remove(workers, i.x)

@@ -22,6 +22,8 @@ func TestInvalidCandidate(t *testing.T) {
 		"template: {spec: {volumes: [{name: other, persistentVolumeClaim: {claimName: data-01234567-0123-4123-8123-0123456789ab-1}}]}}",
 		"template: {spec: {containers: [{name: worker, ports: [{containerPort: 70000}]}]}}",
 		"volumeClaimTemplate: {spec: {}}",
+		"volumeClaimTemplate: {spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}, dataSource: {kind: PersistentVolumeClaim, name: old}}}",
+		"volumeClaimTemplate: {spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}, dataSourceRef: {kind: VolumeSnapshot, name: old}}}",
 		"volumeClaimTemplate: {spec: {accessModes: [ReadOnlyMany], resources: {requests: {storage: 1Gi}}}}",
 		"volumeClaimTemplate: {spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 0}}}}",
 		"volumeClaimTemplate: {spec: {accessModes: [ReadWriteOncePod, ReadWriteMany], resources: {requests: {storage: 1Gi}}}}",
@@ -99,4 +101,16 @@ func TestSiteStorageAndListeners(t *testing.T) {
 	d := defaults()
 	d.Conductor = []byte("paths: {db_path: /var/lib/node-infra/sandbox/node-ctl.db, config_socket: /run/sandbox/node-ctl.socket}")
 	plan(t, sample(), d)
+}
+
+func TestGenerationStorageNames(t *testing.T) {
+	const uid = "01234567-0123-4123-8123-0123456789ab"
+	for _, suffix := range []string{"", "-1234567890abcdef12345678"} {
+		slot := uid + "-0" + suffix
+		for _, name := range []string{"data-" + slot, "bound-" + slot, "bound-" + slot + "-history", "bound-" + slot + "-retired"} {
+			if StorageOwner(name) != uid {
+				t.Fatal("generation escaped storage protection", name)
+			}
+		}
+	}
 }

@@ -19,14 +19,26 @@ import (
 // disruption: admission policy, placement and the live backends can change
 // between assigning the revision and the first drain.
 func (i *instance) beforeDrain() error {
-	if err := i.preflight(i.x, i.w); err != nil {
-		return fmt.Errorf("preflight %s: %w", i.w.Name, err)
+	op := i.w.Status.Update
+	if op == nil || !op.Shrink && !op.Maintenance {
+		if err := i.preflight(i.x, i.w); err != nil {
+			return fmt.Errorf("preflight %s: %w", i.w.Name, err)
+		}
 	}
 	items, err := i.list(workers, setID+"="+string(i.set.UID))
 	if err != nil {
 		return err
 	}
 	n := i.set.Spec.Count()
+	if op != nil {
+		n = op.TargetReplicas
+	}
+	if op != nil && op.Shrink {
+		if op.TargetReplicas != n || i.w.Spec.Ordinal < n {
+			return fmt.Errorf("scale target changed")
+		}
+		n = i.w.Spec.Ordinal + 1
+	}
 	if len(items) != int(n) {
 		return fmt.Errorf("waiting for scaling to finish")
 	}
@@ -40,7 +52,7 @@ func (i *instance) beforeDrain() error {
 		if err != nil {
 			return err
 		}
-		if w.DeletionTimestamp != nil || w.Annotations[maintenance] == "true" || w.Spec.DesiredState != "Running" ||
+		if w.DeletionTimestamp != nil || w.UID != i.w.UID && w.Spec.DesiredState != "Running" ||
 			w.Spec.Ordinal < 0 || w.Spec.Ordinal >= n || w.Name != i.set.Name+"-"+strconv.Itoa(int(w.Spec.Ordinal)) {
 			return fmt.Errorf("waiting for %s maintenance or retirement", w.Name)
 		}
@@ -51,10 +63,14 @@ func (i *instance) beforeDrain() error {
 			}
 			continue
 		}
-		if w.Status.CurrentRevision == "" {
-			continue // never served
+		if w.Status.CurrentRevision == "" || w.Status.Update != nil || w.Status.CurrentRevision != w.Spec.RevisionName {
+			return fmt.Errorf("waiting for %s to converge", w.Name)
 		}
-		peer := instance{group: i.group, x: x, w: w}
+		f, err := i.frozen(w.Spec.RevisionName)
+		if err != nil {
+			return fmt.Errorf("waiting for peer %s revision: %w", w.Name, err)
+		}
+		peer := instance{group: f, x: x, w: w}
 		if err := peer.servingPeer(); err != nil {
 			return fmt.Errorf("waiting for %s: %w", w.Name, err)
 		}
@@ -65,6 +81,14 @@ func (i *instance) beforeDrain() error {
 	parent, err := i.get(sets, i.set.Name)
 	if err != nil {
 		return err
+	}
+	active, _, _ := u.NestedString(i.parent.Object, "status", "activeWorker")
+	if parent != nil && op != nil {
+		live, _, _ := u.NestedString(parent.Object, "status", "activeWorker")
+		operation, _, _ := u.NestedString(parent.Object, "status", "activeOperationID")
+		if operation != op.OperationID || active != i.w.Name || live != active {
+			return fmt.Errorf("operation slot changed")
+		}
 	}
 	if parent == nil || parent.GetUID() != i.set.UID || parent.GetDeletionTimestamp() != nil || parent.GetGeneration() != i.set.Generation {
 		return fmt.Errorf("WorkerSet changed during preflight")
@@ -97,7 +121,41 @@ func (i *instance) servingPeer() error {
 	if !nodeReady(node) || node.GetUID() != s.NodeUID {
 		return fmt.Errorf("original Node unavailable")
 	}
-	i.podState = pod
+	i.podState, i.p = pod, raw
+	if !s.PermitIssued || s.BootstrapRequired || pod.Annotations[issued] != string(pod.UID) || s.DataBindingUID == "" {
+		return fmt.Errorf("unverified peer generation")
+	}
+	if err := i.validatePodData(); err != nil {
+		return err
+	}
+	claim, _, err := i.storage()
+	if err != nil {
+		return err
+	}
+	if err := i.recordVolume(claim, node); err != nil {
+		return err
+	}
+	for _, name := range []string{s.API.RouteName, s.Proxy.RouteName} {
+		if name == "" {
+			continue
+		}
+		route, err := i.get(routes, name)
+		if err != nil {
+			return err
+		}
+		if route == nil || route.GetDeletionTimestamp() != nil || checkOwner(route, i.x) != nil || !resolved(route) {
+			return fmt.Errorf("route %s has no current acceptance", name)
+		}
+	}
+	state, err := i.call("status")
+	if err != nil || state.Phase != "running" {
+		return fmt.Errorf("native service unavailable")
+	}
+	for _, t := range []string{"GatewayReady", "EgressReady"} {
+		if meta.FindStatusCondition(s.Conditions, t) != nil && !meta.IsStatusConditionTrue(s.Conditions, t) {
+			return fmt.Errorf("waiting for %s", t)
+		}
+	}
 	for _, role := range []string{"api", "proxy"} {
 		name := w.Name + "-" + role
 		svc, err := i.get(services, name)

@@ -14,11 +14,26 @@ if existing=$(kubectl -n pilot-system get deployment pilot-operator --ignore-not
  fi
  oldworker=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--worker-image=//p')
  oldpins=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--compatible-worker-images=//p')
- oldhelper=$(printf '%s' "$existing" | tr ' ' '\n' | sed -n 's/^--helper-image=//p')
 else
  exit 1
 fi
-helper=${HELPER_IMAGE:-${oldhelper:-$PILOT_IMAGE}}
+# The previous controller may already have started retiring several Workers
+# under a deleting owner. Finish those operations before changing the CRDs,
+# admission rules or leader. The new controller cannot reconstruct consent.
+if [ -n "$existing" ]; then
+ terminating=$(kubectl -n "$ns" get workersets.pilot.kuasar-sandbox.io -o 'go-template={{range .items}}{{if .metadata.deletionTimestamp}}{{.metadata.name}} {{end}}{{end}}')
+ if [ -n "$terminating" ]; then
+  echo "Finish deleting these WorkerSets with the installed controller before upgrading: $terminating" >&2
+  exit 1
+ fi
+fi
+# A legacy helper checks only the set and ordinal. New generations require
+# the directory guard supplied by this operator build.
+helper=${HELPER_IMAGE:-$PILOT_IMAGE}
+if [ "${helper##*@}" != "${PILOT_IMAGE##*@}" ]; then
+ echo "HELPER_IMAGE must mirror the current PILOT_IMAGE digest" >&2
+ exit 1
+fi
 # Registry mirrors can rename the repository but must preserve the manifests.
 if [ -s images.env ]; then
  expected_worker=$(sed -n 's/^WORKER_IMAGE=.*@//p' images.env)
