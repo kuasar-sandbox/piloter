@@ -30,6 +30,7 @@ type WorkerSetSpec struct {
 	UpdateStrategy      UpdateStrategy                `json:"updateStrategy,omitempty"`
 	Replicas            *int32                        `json:"replicas,omitempty"`
 	Image               string                        `json:"image,omitempty"`
+	HelperImage         string                        `json:"helperImage,omitempty"`
 	Resources           corev1.ResourceRequirements   `json:"resources,omitempty"`
 	Template            corev1.PodTemplateSpec        `json:"template,omitempty"`
 	VolumeClaimTemplate *corev1.PersistentVolumeClaim `json:"volumeClaimTemplate,omitempty"`
@@ -132,6 +133,7 @@ type WorkerUpdate struct {
 type WorkerStatus struct {
 	Update               *WorkerUpdate               `json:"update,omitempty"`
 	ActiveDataGeneration string                      `json:"activeDataGeneration,omitempty"`
+	InitializingData     bool                        `json:"initializingData,omitempty"`
 	DataImageDigest      string                      `json:"dataImageDigest,omitempty"`
 	PreviousData         *DataIdentity               `json:"previousData,omitempty"`
 	DataWriterUIDs       []types.UID                 `json:"dataWriterUIDs,omitempty"`

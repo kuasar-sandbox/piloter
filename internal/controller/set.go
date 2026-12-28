@@ -127,6 +127,25 @@ func (g *group) resolve(wanted string) (string, error) {
 	}
 	return pin, nil
 }
+
+const helperPin = prefix + "helper-pin"
+
+// A set may opt into the installed helper without adopting any other
+// installation defaults. Removing the request retains its admitted pin.
+func (c scope) selectHelper(parent *obj, want, fallback string) (string, error) {
+	pin := parent.GetAnnotations()[helperPin]
+	if pin == "" {
+		pin = fallback
+	}
+	if want != "" {
+		if want != c.HelperImage && want != pin {
+			return "", fmt.Errorf("spec.helperImage must select the installed helper or keep the current pin")
+		}
+		return want, nil
+	}
+	return pin, nil
+}
+
 func (g *group) config() error {
 	s := g.set.Spec
 	// Installation changes must not roll every existing WorkerSet.
@@ -150,6 +169,11 @@ func (g *group) config() error {
 			g.legacyHelper, _ = data["helper"].(string)
 		}
 	}
+	helper, err := g.selectHelper(g.parent, s.HelperImage, g.HelperImage)
+	if err != nil {
+		return err
+	}
+	g.HelperImage = helper
 	cfg, sec := g.siteConfig, g.siteSecret
 	if s.ConfigMapRef != nil {
 		cfg = s.ConfigMapRef.Name

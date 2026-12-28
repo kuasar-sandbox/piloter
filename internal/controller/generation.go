@@ -87,6 +87,7 @@ func (i *instance) preflightStorage(replace bool) error {
 	}
 	s.DataClaimName = "data-" + i.slot()
 	s.DataWriterUIDs = nil
+	s.InitializingData = true
 	claim, err := i.claimObject(i.slot())
 	if err != nil {
 		return err
@@ -140,6 +141,16 @@ func (i *instance) writers() string {
 	return strings.Join(ids, ",")
 }
 
+// This authorization is specific to a new data generation. Missing fields
+// in historical Worker or PreviousData records never authorize an empty
+// directory after an earlier startup permit.
+func (i *instance) initializing() string {
+	if i.w.Status.InitializingData {
+		return i.w.Status.ActiveDataGeneration
+	}
+	return ""
+}
+
 // Check actual Pod inputs before the UID-specific grant, including any
 // changes made by admission between preflight and real Pod creation.
 func (i *instance) validatePodData() error {
@@ -150,8 +161,9 @@ func (i *instance) validatePodData() error {
 	if len(p.Spec.Containers) == 0 || s.DataImageDigest == "" || imageDigest(p.Spec.Containers[0].Image) != s.DataImageDigest {
 		return fmt.Errorf("worker image differs from data generation")
 	}
-	if s.ActiveDataGeneration != legacyGeneration && (s.ActiveDataGeneration == "" || p.Annotations[management.Generation] != s.ActiveDataGeneration ||
-		p.Annotations[issued] == "" && p.Annotations[management.Writers] != i.writers()) {
+	legacy := s.ActiveDataGeneration == legacyGeneration && p.Annotations[management.Generation] == "" && p.Annotations[issued] != ""
+	if !legacy && (s.ActiveDataGeneration == "" || p.Annotations[management.Generation] != s.ActiveDataGeneration ||
+		p.Annotations[issued] == "" && (p.Annotations[management.Writers] != i.writers() || p.Annotations[management.Initializing] != i.initializing())) {
 		return fmt.Errorf("Pod data generation or writer history mismatch")
 	}
 	return i.validateDataMount(p)
@@ -236,7 +248,7 @@ func (i *instance) dataSnapshot(operationID string) *v1.DataIdentity {
 		revision = u.SourceRevision
 	}
 	return &v1.DataIdentity{
-		Generation: s.ActiveDataGeneration, ImageDigest: s.DataImageDigest, Revision: revision, OperationID: operationID,
+		Generation: s.ActiveDataGeneration, Initializing: s.InitializingData, ImageDigest: s.DataImageDigest, Revision: revision, OperationID: operationID,
 		ClaimName: s.DataClaimName, ClaimUID: s.DataClaimUID, KeyUID: s.DataKeyUID, VolumeUID: s.DataVolumeUID, BindingUID: s.DataBindingUID,
 		PodUID: s.AuthorizedPodUID, ContainerID: s.ContainerID, NodeName: s.NodeName, NodeUID: s.NodeUID, WriterUIDs: s.DataWriterUIDs,
 	}
@@ -245,6 +257,7 @@ func (i *instance) dataSnapshot(operationID string) *v1.DataIdentity {
 func (i *instance) restoreData(old *v1.DataIdentity) {
 	s := &i.w.Status
 	s.ActiveDataGeneration, s.DataImageDigest, s.DataWriterUIDs = old.Generation, old.ImageDigest, old.WriterUIDs
+	s.InitializingData = old.Initializing
 	s.DataClaimName, s.DataClaimUID, s.DataKeyUID, s.DataVolumeUID, s.DataBindingUID = old.ClaimName, old.ClaimUID, old.KeyUID, old.VolumeUID, old.BindingUID
 	s.PodRef = nil
 	if old.PodUID != "" {
@@ -270,6 +283,9 @@ func (i *instance) verifyHistory() error {
 	s := &i.w.Status
 	if !s.PermitIssued {
 		return nil
+	}
+	if len(s.DataWriterUIDs) == 0 || slices.Contains(s.DataWriterUIDs, types.UID("")) {
+		return fmt.Errorf("granted generation has no trustworthy writer history")
 	}
 	r, err := i.get(cms, "bound-"+i.slot()+"-history")
 	if err != nil {
@@ -394,7 +410,7 @@ func (i *instance) prepareGeneration(switchAllowed bool, operationID string) (bo
 		}
 	}
 	next := digest([]string{string(i.w.UID), s.ActiveDataGeneration, i.version, operationID})
-	i.restoreData(&v1.DataIdentity{Generation: next, ImageDigest: d})
+	i.restoreData(&v1.DataIdentity{Generation: next, Initializing: true, ImageDigest: d})
 	return true, nil
 }
 
@@ -483,6 +499,13 @@ func (i *instance) adoptLegacy() error {
 	return i.recordVolume(claim, node)
 }
 
+// An unhealthy sidecar must not hide a successful native readiness probe.
+func nativeReady(p *v.Pod) bool {
+	return ready(p) || slices.ContainsFunc(p.Status.ContainerStatuses, func(c v.ContainerStatus) bool {
+		return c.Name == "worker" && c.Ready
+	})
+}
+
 // Called on observation of the protected, UID-specific issued annotation,
 // including after revocation and before finalizer release. Replaying a
 // successful API write after a lost response is safe for both receipts.
@@ -494,7 +517,8 @@ func (i *instance) commitGeneration() (bool, error) {
 	if s.PermitIssued && slices.Contains(s.DataWriterUIDs, p.UID) {
 		// A healthy native process necessarily persisted its locked identity.
 		// Older grant attempts can no longer own the on-disk identity.
-		if ready(p) && len(s.DataWriterUIDs) > 1 {
+		if (s.InitializingData || len(s.DataWriterUIDs) > 1) && nativeReady(p) {
+			s.InitializingData = false
 			s.DataWriterUIDs = []types.UID{p.UID}
 			return true, nil
 		}
@@ -536,6 +560,9 @@ func (i *instance) commitGeneration() (bool, error) {
 	}
 	s.ReceiptPending = false
 	s.DataWriterUIDs = append(s.DataWriterUIDs, p.UID)
+	if nativeReady(p) {
+		s.InitializingData = false
+	}
 	return true, nil
 }
 

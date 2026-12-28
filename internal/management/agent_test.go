@@ -126,3 +126,42 @@ func TestGenerationDirectory(t *testing.T) {
 		t.Fatal("accepted other ordinal")
 	}
 }
+
+func TestRetryRequiresUninitializedGeneration(t *testing.T) {
+	dir := t.TempDir()
+	if err := verifyDirectory(dir, "previously-granted-pod"); err != errMissingIdentity {
+		t.Fatal("empty directory with an earlier writer", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "lost+found"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := map[string]string{Generation: "generation", Writers: "first-attempt"}
+	for _, init := range []string{"", "different-generation"} {
+		a[Initializing] = init
+		if err := verifyAttempt(dir, a); err != errMissingIdentity {
+			t.Fatal("previously initialized directory accepted", err)
+		}
+	}
+	a[Initializing] = "generation"
+	if err := verifyAttempt(dir, a); err != nil {
+		t.Fatal("retry after interrupted grant", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unknown"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAttempt(dir, a); err == nil {
+		t.Fatal("initialization accepted unknown data")
+	}
+	t.Setenv("PILOT_SET_UID", "set")
+	t.Setenv("PILOT_ORDINAL", "0")
+	if err := os.WriteFile(filepath.Join(dir, ".pilot-identity"), []byte(`{"PILOT_SET_UID":"set","PILOT_ORDINAL":"0","PILOT_POD_UID":"unknown"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAttempt(dir, a); err == nil {
+		t.Fatal("initialization bypassed identity check")
+	}
+	a[Writers] = "unknown"
+	if err := verifyAttempt(dir, a); err != nil {
+		t.Fatal("matching identity rejected", err)
+	}
+}

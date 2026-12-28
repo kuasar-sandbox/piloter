@@ -167,6 +167,9 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 		if err != nil {
 			return err
 		}
+		if _, err := c.selectHelper(raw, set.Spec.HelperImage, c.HelperImage); err != nil {
+			return err
+		}
 		if set.Spec.Count() == 0 {
 			return nil
 		}

@@ -311,7 +311,7 @@ func (g *group) commitPin() error {
 	if base == "" {
 		base = g.version
 	}
-	pins := map[string]string{prefix + "image-pin": g.image, prefix + "image-source": g.imageSource,
+	pins := map[string]string{helperPin: g.HelperImage, prefix + "image-pin": g.image, prefix + "image-source": g.imageSource,
 		prefix + "using-default": strconv.FormatBool(g.usingDefault), prefix + "defaults-revision": base}
 	for key, value := range pins {
 		if a[key] != value {

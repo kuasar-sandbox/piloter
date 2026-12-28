@@ -362,6 +362,9 @@ func (i *instance) podObject(plan *render.Plan, name string) (*obj, error) {
 	p.Annotations[prefix+"runtime-secret"] = name
 	p.Annotations[management.Generation] = i.w.Status.ActiveDataGeneration
 	p.Annotations[management.Writers] = i.writers()
+	if generation := i.initializing(); generation != "" {
+		p.Annotations[management.Initializing] = generation
+	}
 	if len(plan.Egress.VNIs) != 0 {
 		p.Annotations[prefix+"initial-areas"] = management.Revision(plan.Areas)
 	}

@@ -215,3 +215,50 @@ func TestOrdinalExpansionIdentity(t *testing.T) {
 		t.Fatal("wrong identity for a fixed single-ordinal route matching a generated host")
 	}
 }
+
+func TestHelperAdoptionPinsOnlyTheSelectedBuild(t *testing.T) {
+	g := frozenGroup(t)
+	old := g.version
+	oldHelper := g.HelperImage
+	adopt := "example.invalid/helper@sha256:" + strings.Repeat("d", 64)
+	g.Controller.HelperImage = adopt
+	change := func(want string) (*group, error) {
+		set, err := decode[v1.WorkerSet](g.parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.Spec.HelperImage = want
+		next := &group{scope: g.scope, parent: g.parent, set: set}
+		return next, next.config()
+	}
+	if _, err := change(generationA); err == nil {
+		t.Fatal("accepted arbitrary helper")
+	}
+	next, err := change(adopt)
+	if err != nil || next.version == old || next.HelperImage != adopt {
+		t.Fatal("explicit helper adoption did not change revision", err)
+	}
+	w := &v1.Worker{Status: v1.WorkerStatus{CurrentRevision: old, DataImageDigest: imageDigest(g.image)}}
+	action, plan, err := next.planChange(nil, w)
+	if err != nil || action != "Drain" || plan["storage"] != "Keep" || plan["pod"] != "Replace" {
+		t.Fatal(action, plan, err)
+	}
+	if err := next.commitPin(); err != nil {
+		t.Fatal(err)
+	}
+	g.parent = next.parent
+	g.Controller.HelperImage = "example.invalid/helper@sha256:" + strings.Repeat("e", 64)
+	for _, want := range []string{adopt, ""} {
+		still, err := change(want)
+		if err != nil || still.version != next.version || still.HelperImage != adopt {
+			t.Fatal("lost adopted helper when request cleared or installation changed", err)
+		}
+	}
+	if _, err := change(oldHelper); err == nil {
+		t.Fatal("accepted unapproved downgrade to the initial helper")
+	}
+	before, err := next.forRevision(old)
+	if err != nil || before.HelperImage != oldHelper {
+		t.Fatal("reinterpreted a frozen revision", err)
+	}
+}

@@ -37,12 +37,14 @@ import (
 )
 
 const (
-	Dir        = "/opt/pilot/auth/"
-	Permit     = "pilot.kuasar-sandbox.io/authorized"
-	Generation = "pilot.kuasar-sandbox.io/data-generation"
-	Writers    = "pilot.kuasar-sandbox.io/data-writers"
-	Label      = "pilot.kuasar-sandbox.io/pod-uid"
-	Areas      = "/opt/pilot/net/areas.json"
+	Dir             = "/opt/pilot/auth/"
+	Permit          = "pilot.kuasar-sandbox.io/authorized"
+	Generation      = "pilot.kuasar-sandbox.io/data-generation"
+	Writers         = "pilot.kuasar-sandbox.io/data-writers"
+	Initializing    = "pilot.kuasar-sandbox.io/initializing-data"
+	MissingIdentity = "pilot: missing identity on initialized data generation"
+	Label           = "pilot.kuasar-sandbox.io/pod-uid"
+	Areas           = "/opt/pilot/net/areas.json"
 )
 
 func Random() string { var key [32]byte; rand.Read(key[:]); return hex.EncodeToString(key[:]) }
@@ -101,7 +103,16 @@ func Authorize(ctx context.Context) error {
 					}
 					return errors.New("missing data generation")
 				}
-				return verifyDirectory("/var/lib/node-infra", p.GetAnnotations()[Writers])
+				err := verifyAttempt("/var/lib/node-infra", p.GetAnnotations())
+				if errors.Is(err, errMissingIdentity) {
+					// Give kubelet a precise failure to report. Rejection under
+					// the directory lock does not depend on log visibility.
+					if f, e := os.OpenFile("/dev/termination-log", os.O_WRONLY|os.O_TRUNC, 0); e == nil {
+						_, _ = f.WriteString(MissingIdentity)
+						_ = f.Close()
+					}
+				}
+				return err
 			}
 		}
 		select {
@@ -110,6 +121,19 @@ func Authorize(ctx context.Context) error {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+var errMissingIdentity = errors.New(MissingIdentity)
+
+func verifyAttempt(dir string, annotations map[string]string) error {
+	err := verifyDirectory(dir, annotations[Writers])
+	// A grant can be interrupted before the native launcher publishes its
+	// identity. Only the matching, explicitly initializing generation may
+	// retry from an empty directory. Existing identities are still checked.
+	if errors.Is(err, errMissingIdentity) && annotations[Generation] != "" && annotations[Initializing] == annotations[Generation] {
+		return nil
+	}
+	return err
 }
 
 // The native launcher holds the directory lock for this entire check.
@@ -127,6 +151,9 @@ func verifyDirectory(dir, writers string) error {
 			if e.Name() != "lost+found" || !e.IsDir() {
 				return errors.New("new data directory is not empty")
 			}
+		}
+		if writers != "" {
+			return errMissingIdentity
 		}
 		return nil
 	}
