@@ -65,20 +65,25 @@ func (g *group) preflightNew(k int32) error {
 	return i.checkCandidate(true, true, false)
 }
 
+func withdrawing(w *v1.Worker, target string) bool {
+	u := w.Status.Update
+	return u != nil && w.Status.PreviousData != nil && !u.Committed && !u.TargetGranted && target == u.SourceRevision
+}
+
 func (g *group) preflight(x *obj, w *v1.Worker) error {
-	if u, old := w.Status.Update, w.Status.PreviousData; u != nil && old != nil && !u.Committed && !u.TargetGranted && g.version == u.SourceRevision {
+	if withdrawing(w, g.version) {
 		// Do not budget a third data volume to withdraw an unissued attempt.
 		// Validate the recorded source without disturbing the candidate.
 		prior := *w
 		i := instance{group: g, x: x, w: &prior}
-		i.restoreData(old)
+		i.restoreData(w.Status.PreviousData)
 		prior.Status.PreviousData = nil
 		if err := i.verifyReleased(); err != nil {
 			return err
 		}
 		return i.checkCandidate(false, false, true)
 	}
-	action, _, err := g.planChange(x, w)
+	action, actions, err := g.planChange(x, w)
 	if err != nil {
 		return err
 	}
@@ -86,7 +91,31 @@ func (g *group) preflight(x *obj, w *v1.Worker) error {
 	// expose that provisional identity to the live Worker or write status.
 	copy := *w
 	i := instance{group: g, x: x, w: &copy}
-	renewal := w.Status.Update != nil && w.Status.Update.Renewal
+	renewal := w.Status.Update != nil && w.Status.Update.Renewal || w.Annotations[renewPodUID] != ""
+	if actions["pod"] == "Keep" && !renewal {
+		// A live update never creates runtime credentials or a replacement
+		// Pod. Verify the retained execution instead of spending Pod quota.
+		raw, err := g.get(pods, w.Name)
+		if err != nil {
+			return err
+		}
+		if raw == nil || raw.GetDeletionTimestamp() != nil || checkOwner(raw, x) != nil ||
+			w.Status.PodRef == nil || raw.GetUID() != w.Status.PodRef.UID {
+			return fmt.Errorf("waiting for retained Pod %s", w.Name)
+		}
+		i.podState, err = decode[v.Pod](raw)
+		if err != nil {
+			return err
+		}
+		if err = i.validatePodData(); err != nil {
+			return err
+		}
+		p, err := render.Build(i.set, w.Spec.Ordinal, i.defaults)
+		if err != nil {
+			return err
+		}
+		return i.checkEndpoints(p, actions)
+	}
 	return i.checkCandidate(false, action == "Retire", action != "None" || renewal)
 }
 
@@ -143,19 +172,10 @@ func (i *instance) checkCandidate(fresh, replace, checkPlacement bool) error {
 	if err = i.validateDataMount(pod); err != nil {
 		return err
 	}
-	for _, svc := range p.Services {
-		svc.Spec.Selector[workerID] = string(i.w.UID)
-		svc.Spec.Selector[setID] = string(i.set.UID)
-		if err := i.checkEndpoint(services, encode(svc)); err != nil {
-			return err
-		}
+	if i.admitted != nil {
+		i.admitted[i.w.Spec.Ordinal] = podCost(pod.Spec)
 	}
-	for _, route := range p.Routes {
-		if err := i.checkEndpoint(routes, route.DeepCopy()); err != nil {
-			return err
-		}
-	}
-	if err = i.checkIngress(p); err != nil {
+	if err = i.checkEndpoints(p, nil); err != nil {
 		return err
 	}
 	if checkPlacement && i.w.Status.NodeUID != "" {
@@ -164,9 +184,29 @@ func (i *instance) checkCandidate(fresh, replace, checkPlacement bool) error {
 	return nil
 }
 
+func (i *instance) checkEndpoints(p *render.Plan, actions map[string]string) error {
+	for j, svc := range p.Services {
+		role := []string{"api", "proxy"}[j]
+		svc.Spec.Selector[workerID] = string(i.w.UID)
+		svc.Spec.Selector[setID] = string(i.set.UID)
+		if i.podState != nil {
+			svc.Spec.Selector[render.PodUIDLabel] = string(i.podState.UID)
+		}
+		if err := i.checkEndpoint(services, encode(svc), actions[role+"Service"] == "Keep"); err != nil {
+			return err
+		}
+		if route := routeNamed(p, svc.Name); route != nil {
+			if err := i.checkEndpoint(routes, route.DeepCopy(), actions[role+"HTTPRoute"] == "Keep"); err != nil {
+				return err
+			}
+		}
+	}
+	return i.checkIngress(p)
+}
+
 // The installed Gateway API CRD is authoritative for route rules and filters.
 // Dry-run updates reuse the live Service addresses and existing ownership.
-func (i *instance) checkEndpoint(r resource, desired *obj) error {
+func (i *instance) checkEndpoint(r resource, desired *obj, keep bool) error {
 	bind(desired, i.x)
 	old, err := i.get(r, desired.GetName())
 	if err != nil {
@@ -179,6 +219,9 @@ func (i *instance) checkEndpoint(r resource, desired *obj) error {
 		if old.GetDeletionTimestamp() != nil {
 			return fmt.Errorf("%s %s is being deleted", old.GetKind(), old.GetName())
 		}
+	}
+	if keep && old != nil {
+		return nil
 	}
 	if old == nil || r == services && headless(old) != headless(desired) {
 		// Switching Service address families between headless and virtual

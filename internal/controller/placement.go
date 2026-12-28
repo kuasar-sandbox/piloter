@@ -132,7 +132,15 @@ func matchesNode(n *v.Node, sel *v.NodeSelector) bool {
 
 // Account for overlapping restartable init containers, the peak of
 // sequential init stages, and overhead injected by RuntimeClass admission.
-func podRequests(p v.PodSpec) v.ResourceList {
+func podRequests(p v.PodSpec) v.ResourceList { return podResources(p, false) }
+
+func podResources(p v.PodSpec, limits bool) v.ResourceList {
+	values := func(r v.ResourceRequirements) v.ResourceList {
+		if limits {
+			return r.Limits
+		}
+		return r.Requests
+	}
 	add := func(dst, src v.ResourceList) {
 		for k, q := range src {
 			sum := dst[k]
@@ -150,22 +158,28 @@ func podRequests(p v.PodSpec) v.ResourceList {
 	steady, peak := v.ResourceList{}, v.ResourceList{}
 	for _, c := range p.InitContainers {
 		if c.RestartPolicy != nil && *c.RestartPolicy == v.ContainerRestartPolicyAlways {
-			add(steady, c.Resources.Requests)
+			add(steady, values(c.Resources))
 		} else {
 			stage := steady.DeepCopy()
-			add(stage, c.Resources.Requests)
+			add(stage, values(c.Resources))
 			maximum(peak, stage)
 		}
 	}
 	for _, c := range p.Containers {
-		add(steady, c.Resources.Requests)
+		add(steady, values(c.Resources))
 	}
 	maximum(steady, peak)
 	if p.Resources != nil {
-		for k, q := range p.Resources.Requests {
+		for k, q := range values(*p.Resources) {
 			steady[k] = q.DeepCopy()
 		}
 	}
-	add(steady, p.Overhead)
+	for key, overhead := range p.Overhead {
+		sum := steady[key]
+		if !limits || !sum.IsZero() {
+			sum.Add(overhead)
+			steady[key] = sum
+		}
+	}
 	return steady
 }

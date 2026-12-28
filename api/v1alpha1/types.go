@@ -87,6 +87,8 @@ type WorkerSetStatus struct {
 	UpdatedReplicas    int32              `json:"updatedReplicas,omitempty"`
 	Selector           string             `json:"selector,omitempty"`
 	CurrentRevision    string             `json:"currentRevision,omitempty"`
+	PreviousRevision   string             `json:"previousRevision,omitempty"`
+	FromZero           bool               `json:"fromZero,omitempty"`
 	UpdateRevision     string             `json:"updateRevision,omitempty"`
 	AreasRevision      string             `json:"areasRevision,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
@@ -137,6 +139,7 @@ type WorkerStatus struct {
 	LastOperationID      string                      `json:"lastOperationID,omitempty"`
 	BootstrapRequired    bool                        `json:"bootstrapRequired,omitempty"`
 	PermitIssued         bool                        `json:"permitIssued,omitempty"`
+	ReceiptPending       bool                        `json:"receiptPending,omitempty"`
 	SealedPodUID         types.UID                   `json:"sealedPodUID,omitempty"`
 	PodHash              string                      `json:"podHash,omitempty"`
 	ContainerID          string                      `json:"containerID,omitempty"`

@@ -79,7 +79,7 @@ func (g *group) planChange(x *obj, w *v1.Worker) (string, map[string]string, err
 		}
 		different = from.DigestStr() != to.DigestStr()
 	}
-	if different || claimDigest(g.set.Spec.VolumeClaimTemplate) != claimDigest(old.set.Spec.VolumeClaimTemplate) {
+	if g.replaceData(old, different) {
 		a["storage"], a["pod"] = "Replace", "Replace"
 		return "Retire", a, nil
 	}
@@ -88,4 +88,8 @@ func (g *group) planChange(x *obj, w *v1.Worker) (string, map[string]string, err
 		return "Drain", a, nil
 	}
 	return "None", a, nil
+}
+
+func (g *group) replaceData(old *group, differentImage bool) bool {
+	return differentImage || claimDigest(g.set.Spec.VolumeClaimTemplate) != claimDigest(old.set.Spec.VolumeClaimTemplate)
 }

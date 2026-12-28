@@ -50,7 +50,9 @@ func (g *group) selectOrdinal(ords []int32, all map[int32]*v1.Worker, n int32) i
 		}
 	}
 	if len(ords) > 0 && ords[0] >= n {
-		if n > 0 && g.configErr != nil {
+		// Zero replicas needs no site inputs, but each used generation
+		// still needs a durable retirement receipt.
+		if g.quotaBlocked || n > 0 && g.configErr != nil {
 			return -1
 		}
 		return ords[0]
@@ -124,6 +126,9 @@ func (g *group) dispatch(x *obj, k, n, roll int32) error {
 		return err
 	}
 	s := &w.Status
+	if s.ReceiptPending {
+		return g.observeFrozen(x, w)
+	}
 	if renew := w.Annotations[renewPodUID]; renew != "" && (s.PodRef == nil || renew != string(s.PodRef.UID)) {
 		_, err = g.patch(workers, x, map[string]any{"annotations": map[string]any{renewPodUID: nil}})
 		return err
