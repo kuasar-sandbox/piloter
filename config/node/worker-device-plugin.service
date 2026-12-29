@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=Kuasar Worker KVM and TUN device plugin
+After=kubelet.service k3s.service k3s-agent.service
+StartLimitIntervalSec=0
+
+[Service]
+Environment=WORKER_DEVICE_SLOTS=110
+EnvironmentFile=-/etc/default/worker-device-plugin
+ExecStart=/usr/local/bin/worker-device-plugin --slots=${WORKER_DEVICE_SLOTS}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kubelet/device-plugins
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

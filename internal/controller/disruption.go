@@ -169,7 +169,7 @@ func (i *instance) servingPeer() error {
 		return fmt.Errorf("original Node unavailable")
 	}
 	i.podState, i.p = pod, raw
-	if !s.PermitIssued || s.BootstrapRequired || pod.Annotations[issued] != string(pod.UID) || s.DataBindingUID == "" {
+	if !qualified(pod, s) || !s.PermitIssued || s.BootstrapRequired || pod.Annotations[issued] != string(pod.UID) || s.DataBindingUID == "" {
 		return fmt.Errorf("unverified peer generation")
 	}
 	if err := i.validatePodData(); err != nil {
@@ -236,7 +236,7 @@ func (i *instance) restoreServingPod() error {
 		return err
 	}
 	uid := string(pod.UID)
-	if s.CurrentRevision == "" || pod.Labels[revLabel] != s.CurrentRevision || pod.Annotations[management.Permit] != uid {
+	if !qualified(pod, s) || s.BootstrapRequired || s.CurrentRevision == "" || pod.Labels[revLabel] != s.CurrentRevision || pod.Annotations[management.Permit] != uid {
 		return fmt.Errorf("waiting for the authorized current revision")
 	}
 	if (pod.Annotations[prefix+"initial-areas"] != "" || len(s.Egress.VNIs) > 0) && !meta.IsStatusConditionTrue(s.Conditions, "EgressReady") {

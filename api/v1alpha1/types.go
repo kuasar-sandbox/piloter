@@ -145,6 +145,7 @@ type WorkerStatus struct {
 	SealedPodUID         types.UID                   `json:"sealedPodUID,omitempty"`
 	PodHash              string                      `json:"podHash,omitempty"`
 	ContainerID          string                      `json:"containerID,omitempty"`
+	QualifiedPodUID      types.UID                   `json:"qualifiedPodUID,omitempty"`
 	AuthorizedPodUID     types.UID                   `json:"authorizedPodUID,omitempty"`
 	StoppedPodUID        types.UID                   `json:"stoppedPodUID,omitempty"`
 	DataVolumeUID        types.UID                   `json:"dataVolumeUID,omitempty"`
