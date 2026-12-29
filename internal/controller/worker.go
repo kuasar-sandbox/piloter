@@ -38,6 +38,11 @@ func (i *instance) wait(reason, msg string) error {
 	}
 	if reason != "WaitingForBootstrap" && reason != "Draining" && reason != "DrainBlocked" && reason != "SealBlocked" {
 		for _, t := range []string{"GatewayReady", "EgressReady"} {
+			// Qualification holds publication of a live Pod after its local
+			// policy was confirmed. Keep that receipt across long waits.
+			if t == "EgressReady" && (reason == "QualificationRequired" || reason == "Qualified" || reason == "RuntimeUnavailable") {
+				continue
+			}
 			if meta.IsStatusConditionTrue(i.w.Status.Conditions, t) {
 				condition(&i.w.Status.Conditions, i.w.Generation, t, false, "Unreachable", "awaiting confirmation from the serving Pod")
 			}
@@ -242,6 +247,7 @@ func (i *instance) reconcile() error {
 		s.NodeName = ""
 		s.ContainerID = ""
 		s.AuthorizedPodUID = ""
+		s.QualifiedPodUID = ""
 		s.StoppedPodUID = ""
 		s.SealedPodUID = ""
 		meta.RemoveStatusCondition(&s.Conditions, "EgressReady")
@@ -263,6 +269,7 @@ func (i *instance) reconcile() error {
 		}
 		s.PodRef = &v.ObjectReference{Name: pod.Name, UID: uid, Namespace: w.Namespace}
 		s.AuthorizedPodUID = ""
+		s.QualifiedPodUID = ""
 		s.StoppedPodUID = ""
 		s.SealedPodUID = ""
 		s.NodeUID = ""
@@ -422,6 +429,12 @@ func (i *instance) reconcile() error {
 	if len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Name != "worker" || !equality.Semantic.DeepEqual(pod.Spec.Containers[0].Resources, plan.Pod.Spec.Containers[0].Resources) {
 		return i.blocked("admitted resources differ from the generated budget")
 	}
+	if err := render.ValidateRuntime(pod, plan.Pod); err != nil {
+		return i.blocked(err.Error())
+	}
+	if render.ManagedRuntime(plan.Pod) && permit == "" && !nodeEligible(node) {
+		return i.wait("RuntimeUnavailable", "worker device or node eligibility changed before startup")
+	}
 	s.NodeName = pod.Spec.NodeName
 	s.NodeUID = node.GetUID()
 	s.Resources = pod.Spec.Containers[0].Resources
@@ -518,6 +531,9 @@ func (i *instance) reconcile() error {
 			u.Phase = "WaitingForBootstrap"
 		}
 		return i.wait("WaitingForBootstrap", "verify credentials, templates and native workload on the new generation")
+	}
+	if ok, err := i.qualify(pod, node); !ok {
+		return err
 	}
 	if err = i.endpoints(plan, string(uid)); err != nil {
 		return err
@@ -706,6 +722,7 @@ func (i *instance) cancelUnstarted(authorized bool) error {
 		// Persist cancellation before deleting the evidence. After a crash
 		// the UID-specific cancellation remains on the protected Pod.
 		i.w.Status.AuthorizedPodUID = ""
+		i.w.Status.QualifiedPodUID = ""
 		return i.wait("Cancelling", "startup cancelled before permit was issued")
 	}
 	return i.finish()

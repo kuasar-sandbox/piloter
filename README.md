@@ -4,6 +4,8 @@ Deploy independent [Kuasar Sandbox](https://github.com/kuasar-sandbox/kuasar-san
 
 [中文部署和运维指南](docs/operations_zh.md) · [WorkerSet lifecycle proposal](https://github.com/kuasar-sandbox/piloter/issues/3) · [Releases](https://github.com/kuasar-sandbox/piloter/releases)
 
+For an opt-in KVM Worker with explicit device allocation, a versioned host profile and a workload check before publication, see [Managed KVM Workers](docs/managed-workers.md). Build its host package separately with `make node-bundle`. Existing installations keep their current runtime defaults.
+
 ## Install a paired candidate
 
 Use a disposable **trusted Linux amd64** cluster with KVM, cgroup v2, containerd, CNI, a filesystem StorageClass and permission to run privileged Pods. The sample allocates 4 CPUs and 8 GiB per Worker. The operator manages one dedicated namespace. Only trusted cluster operators should be able to write the resources there. The Worker image in a regular v0.4.0 release lacks the CRI startup and maintenance changes required here.

@@ -114,6 +114,9 @@ func (g *group) preflight(x *obj, w *v1.Worker) error {
 		if err != nil {
 			return err
 		}
+		if err = render.ValidateRuntime(i.podState, p.Pod); err != nil {
+			return err
+		}
 		return i.checkEndpoints(p, actions)
 	}
 	return i.checkCandidate(false, action == "Retire", action != "None" || renewal)
@@ -169,6 +172,9 @@ func (i *instance) checkCandidate(fresh, replace, checkPlacement bool) error {
 		!equality.Semantic.DeepEqual(pod.Spec.Containers[0].Resources, p.Pod.Spec.Containers[0].Resources) {
 		return fmt.Errorf("replacement Pod admission changed the worker image or resource budget")
 	}
+	if err = render.ValidateRuntime(pod, p.Pod); err != nil {
+		return err
+	}
 	if err = i.validateDataMount(pod); err != nil {
 		return err
 	}
@@ -178,7 +184,7 @@ func (i *instance) checkCandidate(fresh, replace, checkPlacement bool) error {
 	if err = i.checkEndpoints(p, nil); err != nil {
 		return err
 	}
-	if checkPlacement && i.w.Status.NodeUID != "" {
+	if (checkPlacement && i.w.Status.NodeUID != "") || render.ManagedRuntime(pod) {
 		return i.checkPlacement(pod, replace)
 	}
 	return nil

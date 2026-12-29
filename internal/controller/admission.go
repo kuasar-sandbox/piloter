@@ -62,7 +62,7 @@ func protected(x *obj) map[string]string {
 		}
 	}
 	for k, v := range x.GetAnnotations() {
-		if strings.HasPrefix(k, prefix) && k != maintenance && !(k == actionKey && x.GetKind() == "Worker") {
+		if strings.HasPrefix(k, prefix) && k != maintenance && !((k == actionKey || k == qualificationKey) && x.GetKind() == "Worker") {
 			fields["a"+k] = v
 		}
 	}
@@ -190,6 +190,11 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 			return nil
 		}
 		if r.Operation == av.Update && old != nil && raw != nil && reflect.DeepEqual(old.Object["spec"], raw.Object["spec"]) && reflect.DeepEqual(protected(old), protected(raw)) && reflect.DeepEqual(old.GetOwnerReferences(), raw.GetOwnerReferences()) {
+			if raw.GetAnnotations()[qualificationKey] != old.GetAnnotations()[qualificationKey] {
+				if err := validateQualification(old, raw); err != nil {
+					return err
+				}
+			}
 			if a := raw.GetAnnotations()[actionKey]; a != "" && old.GetAnnotations()[actionKey] != a {
 				w, err := decode[v1.Worker](old)
 				if err != nil {
@@ -237,8 +242,11 @@ func (c scope) admit(r *av.AdmissionRequest) error {
 				return fmt.Errorf("invalid Worker Pod")
 			}
 			main := p.Spec.Containers[0]
-			if len(main.Command) > 0 || len(main.Args) > 0 || main.SecurityContext == nil || main.SecurityContext.Privileged == nil || !*main.SecurityContext.Privileged {
+			if len(main.Command) > 0 || len(main.Args) > 0 {
 				return fmt.Errorf("invalid system container")
+			}
+			if err := render.ValidateRuntime(p, nil); err != nil {
+				return err
 			}
 			for _, vol := range p.Spec.Volumes {
 				if vol.HostPath != nil {

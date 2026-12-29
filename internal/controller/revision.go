@@ -46,6 +46,7 @@ func (g *group) fingerprint() error {
 	if _, err := name.NewDigest(g.HelperImage); err != nil {
 		return fmt.Errorf("helper image must be pinned by digest")
 	}
+	g.managedRuntime = render.ManagedRuntime(plan.Pod)
 	plan.Pod.Spec.Containers[0].Image = g.image
 	deps, err := g.dependencies(plan.Pod.Spec)
 	if err != nil {

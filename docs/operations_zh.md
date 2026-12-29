@@ -2,10 +2,16 @@
 
 按照 [安装步骤](../README.md) 加载两个镜像并安装。`pilot-system` 部署两个 `pilot-ctl operator` 副本，共同处理准入请求，由 Lease 选出的主副本协调 Worker。`research` 是样例工作命名空间，可用 `PILOT_NAMESPACE` 改名。每台 Worker 都有独立的 Conductor、Proxy、运行池、数据卷和凭据。工作负载只发往选定的 Worker。多副本不提供跨 Worker 调度、数据复制或自动迁移。
 
+## 可选的受管 KVM 运行环境
+
+默认部署沿用原有特权模式。[受管模式](managed-workers.md)使用单独的[节点插件](device-plugin.md)、固定的 Localhost 策略和非特权标志，仍需受信的基础设施节点。启用前请部署集群准入策略、检查设备和节点标签，并先验证一台独立的测试 Worker。不要在业务节点上直接覆盖同名策略文件。
+
+每个新 Pod 都需要验收，包括故障重建。出现 `QualificationRequired` 时使用已配置测试模板的可信运维身份运行 `python3 config/node/qualify.py --namespace research --worker lab-0 --user root`，按实际情况替换命名空间、Worker 和访客账号。检查失败时保持现场，确认原因后再重试或回退。验收不能替代人工退役和新数据代次的初始化确认。请先安排自动化验收或值守，再切换生产组。
+
 ## 安装前检查
 
 - 使用可信的 Linux amd64 节点。检查 `/dev/kvm`、`/dev/net/tun`、cgroup v2、内核 BPF、桥接 CNI、可用的文件系统卷及特权容器权限。配置 `spec.template.spec.nodeSelector` 将 Worker 限定在具备这些能力的节点。可在同一节点上调度多台。
-- 仅授权可信维护人员写 WorkerSet。其模板会生成特权容器。限制对工作命名空间的 Pod 创建、exec、Secret、PVC、Role、ServiceAccount 和准入配置的访问。控制器需要访问 Pod TCP 9444。只允许 API Server 访问准入端口，并限制管理流量。每台 Pod 使用独立的 TLS 凭据、令牌和 UID 校验。
+- 仅授权可信维护人员写 WorkerSet。其默认模板会生成特权容器。限制对工作命名空间的 Pod 创建、exec、Secret、PVC、Role、ServiceAccount 和准入配置的访问。控制器需要访问 Pod TCP 9444。只允许 API Server 访问准入端口，并限制管理流量。每台 Pod 使用独立的 TLS 凭据、令牌和 UID 校验。
 - 安装程序依赖 kubectl、OpenSSL 和能安装 CRD、RBAC、ValidatingWebhookConfiguration 的身份。安装器部署两份准入服务，使用 Lease 选出唯一协调者。准入证书剩余 30 天时，控制器先发布双信任链，确认发布满两分钟后切换服务密钥，继续保留旧信任 24 小时。每台 Worker 的管理凭据在到期前 30 天开始逐台维护更换。若仍有沙箱或构建阻塞排空，需在过期前安排维护。
 - 两个准入副本均不可用时，受保护对象操作、受管命名空间内的 Pod 驱逐及挂载 PVC 的 Pod 创建会失败。无关 Service、普通 ConfigMap 和不挂载 PVC 的普通 Pod 可继续写入。
 - 选择支持真实文件锁和持久化写入的独占文件系统卷。示例依赖默认 StorageClass，也可填写 `spec.volumeClaimTemplate.spec.storageClassName`。本地卷应绑定到具体节点，建议 WaitForFirstConsumer 和 Retain。不要在多台 Worker 之间复用数据目录。

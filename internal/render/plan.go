@@ -235,9 +235,6 @@ func workerPod(set *v1.WorkerSet, name string, d Defaults) (*corev1.Pod, error) 
 	if worker.SecurityContext == nil {
 		worker.SecurityContext = &corev1.SecurityContext{}
 	}
-	if worker.SecurityContext.Privileged != nil && !*worker.SecurityContext.Privileged {
-		return nil, fmt.Errorf("worker must run privileged")
-	}
 	ctx := worker.SecurityContext
 	if ctx.ReadOnlyRootFilesystem != nil && *ctx.ReadOnlyRootFilesystem {
 		return nil, fmt.Errorf("worker requires a writable system image root")
@@ -248,12 +245,20 @@ func workerPod(set *v1.WorkerSet, name string, d Defaults) (*corev1.Pod, error) 
 	yes, no := true, false
 	root := int64(0)
 	ctx.RunAsUser, ctx.RunAsNonRoot = &root, &no
-	worker.SecurityContext.Privileged = &yes
+	if ctx.Privileged == nil {
+		ctx.Privileged = &yes
+	}
 	s.AutomountServiceAccountToken = &no
 	worker.ReadinessProbe = &corev1.Probe{
 		ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/usr/libexec/node-infra/node-infra-runtime", "health"}}},
 		PeriodSeconds: 5, TimeoutSeconds: 4, FailureThreshold: 2,
 	}
 	s.Containers = append([]corev1.Container{worker}, extra...)
-	return &corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: metadata(t.ObjectMeta, name, set.Namespace), Spec: *s}, nil
+	pod := &corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: metadata(t.ObjectMeta, name, set.Namespace), Spec: *s}
+	if !*ctx.Privileged {
+		if err := applyManagedRuntime(pod); err != nil {
+			return nil, err
+		}
+	}
+	return pod, nil
 }

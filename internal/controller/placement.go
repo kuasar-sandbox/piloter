@@ -42,12 +42,14 @@ func (i *instance) checkPlacement(pod *v.Pod, newVolume bool) error {
 		n, err := decode[v.Node](raw)
 		return err == nil && fitsNode(n, pod.Spec, volume, want)
 	}
-	node, err := i.get(nodes, s.NodeName)
-	if err != nil {
-		return err
-	}
-	if fits(node) {
-		return nil
+	if s.NodeName != "" {
+		node, err := i.get(nodes, s.NodeName)
+		if err != nil {
+			return err
+		}
+		if fits(node) {
+			return nil
+		}
 	}
 	if !local {
 		// Only scan other nodes when a move is necessary and possible.

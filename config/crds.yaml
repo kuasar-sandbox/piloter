@@ -282,6 +282,7 @@ spec:
                 nodeName: {type: string}
                 nodeUID: {type: string}
                 containerID: {type: string}
+                qualifiedPodUID: {type: string}
                 authorizedPodUID: {type: string}
                 stoppedPodUID: {type: string}
                 dataClaimName: {type: string}

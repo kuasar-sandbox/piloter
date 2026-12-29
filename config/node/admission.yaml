@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+# Replace MANAGED_NAMESPACE with the same namespace used by config/install.sh.
+# The device plugin is cluster-wide. The lifecycle webhook covers one namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: worker-devices.pilot.kuasar-sandbox.io
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods]
+  variables:
+  - name: device
+    expression: "'kuasar-sandbox.io/worker'"
+  - name: usesDevice
+    expression: >-
+      object.spec.containers.exists(c, has(c.resources) && (
+        (has(dyn(c.resources).requests) && variables.device in dyn(c.resources).requests) ||
+        (has(dyn(c.resources).limits) && variables.device in dyn(c.resources).limits)))
+  validations:
+  - expression: >-
+      !variables.usesDevice || (
+        request.namespace == 'MANAGED_NAMESPACE' &&
+        request.userInfo.username == 'system:serviceaccount:pilot-system:pilot-operator' &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(r,
+          r.apiVersion == 'pilot.kuasar-sandbox.io/v1alpha1' && r.kind == 'Worker' &&
+          has(r.controller) && r.controller) &&
+        object.spec.containers.all(c, c.name == 'worker' || !has(c.resources) || (
+          (!has(dyn(c.resources).requests) || !(variables.device in dyn(c.resources).requests)) &&
+          (!has(dyn(c.resources).limits) || !(variables.device in dyn(c.resources).limits)))))
+    message: Only a Pilot-managed Worker container may request kuasar-sandbox.io/worker
+  - expression: >-
+      !has(object.spec.initContainers) ||
+      !object.spec.initContainers.exists(c, has(c.resources) && (
+        (has(dyn(c.resources).requests) && variables.device in dyn(c.resources).requests) ||
+        (has(dyn(c.resources).limits) && variables.device in dyn(c.resources).limits)))
+    message: Init containers must not request kuasar-sandbox.io/worker
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: worker-devices.pilot.kuasar-sandbox.io
+spec:
+  policyName: worker-devices.pilot.kuasar-sandbox.io
+  validationActions: [Deny]

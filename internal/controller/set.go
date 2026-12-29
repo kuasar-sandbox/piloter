@@ -35,6 +35,7 @@ type group struct {
 	legacyHelper           string
 	imageSource            string
 	usingDefault           bool
+	managedRuntime         bool
 	siteConfig, siteSecret string
 	configErr              error
 	quotaBlocked           bool
@@ -383,11 +384,10 @@ func (c scope) syncSet(parent *obj) error {
 			roll = -1
 		}
 	}
-	// Bootstrap can provision in parallel. Once the group has been serving,
-	// validate every existing member before adding one more. Two controllers
-	// observing the same population can only create the same ordinal.
+	// Managed Workers need a successful first workload check even on a new
+	// set. Preserve parallel initial provisioning for legacy installations.
 	limit := 32
-	if status.CurrentRevision != "" || status.ReadyReplicas != 0 {
+	if g.managedRuntime || status.CurrentRevision != "" || status.ReadyReplicas != 0 {
 		limit = 1
 	}
 	created := 0
