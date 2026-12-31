@@ -10,19 +10,23 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
+    env:
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.25.x'
+          go-version: '1.27.5'
       - name: Verify modules and formatting
         run: |
+          test "$(go env GOVERSION)" = go1.27.5
           go mod tidy -diff
           go mod verify
           test -z "$(gofmt -l api cmd internal)"
       - run: make test
+      - run: make node-bundle
       - run: hack/envtest.sh
       - run: make image && docker run --rm pilot/pilot-ctl:ci version
         env:
